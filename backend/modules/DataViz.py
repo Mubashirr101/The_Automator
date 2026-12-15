@@ -21,7 +21,12 @@ import seaborn as sns
 import missingno as msno
 import plotly.express as px
 import pandas as pd
-import numpy as np
+
+# app colours (match .streamlit/config.toml)
+PRIMARY = "#4F46E5"
+LIGHT = "#A5B4FC"
+ACCENT = "#F97316"
+sns.set_theme(style="whitegrid", palette=[PRIMARY, ACCENT, "#10B981", "#EAB308", "#EC4899", "#06B6D4"])
 
 
 class vizualize:
@@ -33,6 +38,8 @@ class vizualize:
     PAIRPLOT_POINTS = 2000
     # limit for the number of distinct values on each heatmap axis
     MAX_HEATMAP_SIZE = 100
+    # text x-axis values allowed in line/area charts (each one becomes a tick)
+    MAX_TEXT_AXIS_VALUES = 100
 
     def __init__(self):
         pass
@@ -71,6 +78,10 @@ class vizualize:
         with warnings.catch_warnings():
             # pandas warns when it can't infer one date format for the column
             warnings.simplefilter("ignore", UserWarning)
+            # try a sample first: parsing a whole column of non-dates is slow
+            sample = series.dropna().head(200)
+            if pd.to_datetime(sample, errors="coerce").notna().mean() < 0.9:
+                return series
             parsed = pd.to_datetime(series, errors="coerce")
         return parsed if parsed.notna().mean() >= 0.9 else series
 
@@ -78,7 +89,7 @@ class vizualize:
     def histo(self, df, col):
         # histograms
         fig, ax = self._figure()
-        ax.hist(self._numeric(df, col), bins="auto", alpha=0.7, edgecolor="black")
+        ax.hist(self._numeric(df, col), bins="auto", alpha=0.85, color=PRIMARY, edgecolor="white")
         ax.set_xlabel(col)
         ax.set_ylabel("frequency")
         ax.set_title(f"Histogram of {col}")
@@ -120,7 +131,7 @@ class vizualize:
         if values.nunique() < 2:
             raise ValueError(f"'{col}' has a single value, so it has no density curve")
         fig, ax = self._figure()
-        values.plot.density(ax=ax, color="green")
+        values.plot.density(ax=ax, color=PRIMARY)
         ax.set_xlabel(col)
         ax.set_ylabel("density")
         ax.set_title(f"Density plot of {col}")
@@ -167,7 +178,7 @@ class vizualize:
     def barplots_na(self, df):
         # barplots for na counts
         fig, ax = self._figure(10, 6)
-        df.isna().sum().plot(kind="bar", color="skyblue", edgecolor="black", ax=ax)
+        df.isna().sum().plot(kind="bar", color=PRIMARY, edgecolor="white", ax=ax)
         ax.set_title("Missing Values per column")
         ax.set_xlabel("columns")
         ax.set_ylabel("missing values count")
@@ -281,6 +292,13 @@ class vizualize:
         # plotted (returns the data and the y-axis label)
         data = df[[col1, col2]].dropna().copy()
         data[col1] = self._as_time_axis(data[col1])
+        x = data[col1]
+        if not (pd.api.types.is_numeric_dtype(x) or pd.api.types.is_datetime64_any_dtype(x)):
+            if x.nunique() > self.MAX_TEXT_AXIS_VALUES:
+                raise ValueError(
+                    f"'{col1}' isn't a date or numeric column and has {x.nunique():,} different "
+                    "values: choose a date, time or numeric column for the x axis"
+                )
         if data[col1].duplicated().any():
             data = data.groupby(col1, as_index=False)[col2].mean()
             return data, f"mean {col2}"
@@ -290,7 +308,7 @@ class vizualize:
         # line charts
         data, y_label = self._time_series(df, col1, col2)
         fig, ax = self._figure(10, 6)
-        ax.plot(data[col1], data[col2], marker="o", markersize=3, linestyle="-", color="blue")
+        ax.plot(data[col1], data[col2], marker="o", markersize=3, linestyle="-", color=PRIMARY)
         ax.set_title(f"{y_label} vs {col1}", fontsize=16)
         ax.set_xlabel(col1, fontsize=12)
         ax.set_ylabel(y_label, fontsize=12)
@@ -303,8 +321,8 @@ class vizualize:
         # area charts
         data, y_label = self._time_series(df, col1, col2)
         fig, ax = self._figure(10, 6)
-        ax.fill_between(data[col1], data[col2], color="skyblue", alpha=0.4)
-        ax.plot(data[col1], data[col2], color="blue")
+        ax.fill_between(data[col1], data[col2], color=LIGHT, alpha=0.4)
+        ax.plot(data[col1], data[col2], color=PRIMARY)
         ax.set_title(f"{y_label} vs {col1}", fontsize=16)
         ax.set_xlabel(col1, fontsize=12)
         ax.set_ylabel(y_label, fontsize=12)
@@ -347,7 +365,7 @@ class vizualize:
     def outlier_boxplots(self, df, col1):
         # boxplots
         fig, ax = self._figure()
-        sns.boxplot(x=self._numeric(df, col1), color="skyblue", ax=ax)
+        sns.boxplot(x=self._numeric(df, col1), color=LIGHT, ax=ax)
         ax.set_title(f"Boxplot of {col1}", fontsize=16)
         ax.set_xlabel(col1, fontsize=12)
         return fig
@@ -356,9 +374,9 @@ class vizualize:
         # scatter plot with mean +/- 2 standard deviation thresholds
         values = self._numeric(df, col1)
         fig, ax = self._figure()
-        ax.scatter(values.index, values, color="blue", alpha=0.7, s=10)
-        ax.axhline(values.mean() + 2 * values.std(), color="red", linestyle="--", label="Upper Threshold")
-        ax.axhline(values.mean() - 2 * values.std(), color="red", linestyle="--", label="Lower Threshold")
+        ax.scatter(values.index, values, color=PRIMARY, alpha=0.7, s=10)
+        ax.axhline(values.mean() + 2 * values.std(), color=ACCENT, linestyle="--", label="Upper Threshold")
+        ax.axhline(values.mean() - 2 * values.std(), color=ACCENT, linestyle="--", label="Lower Threshold")
         ax.set_title("Scatter Plot with Threshold", fontsize=16)
         ax.set_xlabel("Index", fontsize=12)
         ax.set_ylabel(col1, fontsize=12)
@@ -372,9 +390,9 @@ class vizualize:
             raise ValueError(f"Can't compute z-scores: {col1} has no variation")
         z_scores = ((col - col.mean()) / std).dropna()
         fig, ax = self._figure()
-        ax.hist(z_scores, bins=30, color="lightblue", edgecolor="black")
-        ax.axvline(2, color="red", linestyle="--", label="Outlier Threshold")
-        ax.axvline(-2, color="red", linestyle="--")
+        ax.hist(z_scores, bins=30, color=LIGHT, edgecolor="white")
+        ax.axvline(2, color=ACCENT, linestyle="--", label="Outlier Threshold")
+        ax.axvline(-2, color=ACCENT, linestyle="--")
         ax.set_title(f"Z-Score Histogram of {col1}", fontsize=16)
         ax.set_xlabel("Z-Score", fontsize=12)
         ax.set_ylabel("Frequency", fontsize=12)
@@ -390,9 +408,9 @@ class vizualize:
         lower_bound = Q1 - 1.5 * IQR
         upper_bound = Q3 + 1.5 * IQR
         fig, ax = self._figure()
-        ax.scatter(values.index, values, color="blue", alpha=0.7, s=10)
-        ax.axhline(upper_bound, color="orange", linestyle="--", label="Upper Bound")
-        ax.axhline(lower_bound, color="green", linestyle="--", label="Lower Bound")
+        ax.scatter(values.index, values, color=PRIMARY, alpha=0.7, s=10)
+        ax.axhline(upper_bound, color=ACCENT, linestyle="--", label="Upper Bound")
+        ax.axhline(lower_bound, color="#10B981", linestyle="--", label="Lower Bound")
         ax.set_title("IQR Method for Outlier Detection", fontsize=16)
         ax.set_xlabel("Index", fontsize=12)
         ax.set_ylabel(col1, fontsize=12)

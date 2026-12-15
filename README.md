@@ -13,11 +13,13 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 ---
 
 ### **Key Features**  
-- 📁 **Upload CSV Files**: Seamless file upload interface.  
-- 📊 **Automatic Data Exploration**: Descriptive statistics and visual insights generated in seconds.  
-- 🤖 **Model Creation**: Build predictive models using integrated algorithms.  
-- 📈 **Interactive Visualizations**: Generate and view charts for deeper insights.  
-- 📡 **API Integration**: API Support for live data sources (Something We'll Decide in the future).  
+- 📁 **Upload CSV Files**: Upload a CSV in the sidebar, or try the app with built-in sample data.  
+- 🧹 **Automatic Cleaning**: Fill in missing values with a machine-learning imputer, then switch between the original and cleaned data.  
+- 🗂️ **Overview**: Row/column counts, missing values, duplicates, a per-column summary and a data preview.  
+- 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
+- 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  
+- 🤖 **Model Creation** *(planned)*: Build predictive models using integrated algorithms.  
+- 📡 **API Integration** *(planned)*: Support for live data sources.  
 
 ---
 

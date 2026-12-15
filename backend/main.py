@@ -1,34 +1,34 @@
-# streamlit ui homepage
+# The Automator: Streamlit app
+#
+# Layout
+#   sidebar  : upload a CSV (or use the sample data), clean it, choose which
+#              version of the data (original / cleaned) the tabs analyse
+#   tabs     : Overview | Statistics | Visualize
+#
+# Streamlit reruns this script on every interaction, so the data lives in
+# st.session_state and the expensive steps (reading, cleaning, statistics,
+# charts) are cached.
 import io
 
-import matplotlib.pyplot as plt
-import streamlit as st
+import numpy as np
 import pandas as pd
+import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.DataViz import vizualize
 
 
-@st.cache_data(show_spinner="Reading CSV...")
-def load_csv(file_bytes):
-    # Cached on the file's contents, so reruns don't re-parse the upload
-    return pd.read_csv(io.BytesIO(file_bytes))
-
-
-@st.cache_data(show_spinner="Cleaning data...")
-def clean_data(df):
-    # NaNImputer trains a model per column, so only ever run it once per dataset
-    return clean(df.copy())
-
-
-# For each type in the Data Description tab: the descriptive_stats method that
-# computes it, and which result columns each metric option shows.
+# ── Configuration: statistics ────────────────────────────────────────────────
+# For each statistic: the descriptive_stats method that computes it, a short
+# description, and which result columns each metric option shows.
 STAT_TYPES = {
     "Central Tendency": {
         "func": "central_tendency",
+        "help": "The typical value of each column: mean, median and most frequent value (mode).",
         "metrics": {"Mean": ["Mean"], "Median": ["Median"], "Mode": ["Mode"]},
     },
     "Variability": {
         "func": "variability",
+        "help": "How spread out each numeric column is.",
         "metrics": {
             name: [name]
             for name in (
@@ -43,6 +43,8 @@ STAT_TYPES = {
     },
     "Data Distribution": {
         "func": "distribution",
+        "help": "The shape of each numeric column: skewness (asymmetry), kurtosis "
+        "(how heavy the tails are, relative to a normal distribution), quantiles and deciles.",
         "metrics": {
             "Skewness": ["Skewness"],
             "Kurtosis": ["Kurtosis"],
@@ -54,6 +56,8 @@ STAT_TYPES = {
     },
     "Shape & Spread": {
         "func": "shapeNspread",
+        "help": "The classic summary of each numeric column: count, mean, standard "
+        "deviation and the five-number summary (min, quartiles, max).",
         "metrics": {
             "Min/Max": ["min", "max"],
             "Five-Number Summary": ["min", "25%", "50%", "75%", "max"],
@@ -61,6 +65,8 @@ STAT_TYPES = {
     },
     "Multivariate Relationships": {
         "func": "relationships_mvar",
+        "help": "How columns move together: correlation and covariance for each pair of "
+        "numeric columns, and crosstabs for pairs of categorical columns.",
         "metrics": {
             "Correlation Coefficient": ["Pearson", "Spearman", "Kendall"],
             "Covariance": ["Covariance"],
@@ -69,6 +75,8 @@ STAT_TYPES = {
     },
     "Frequency Analysis": {
         "func": "freq_analysis",
+        "help": "How often each value occurs in each column, as counts, percentages "
+        "and running totals.",
         "metrics": {
             "Counts": ["Count"],
             "Proportions": ["Proportion (%)"],
@@ -77,8 +85,8 @@ STAT_TYPES = {
     },
     "Dataset Description": {
         "func": "dataset_desc",
+        "help": "The data type, missing values, distinct values and repeated values of each column.",
         "metrics": {
-            "Dimensions": [],
             "Datatypes": ["Datatype"],
             "Missing Values": ["Missing Values"],
             "Unique Values": ["Unique Values"],
@@ -86,74 +94,182 @@ STAT_TYPES = {
         },
     },
 }
-# types whose results only cover numeric columns
+# statistics that only cover numeric columns
 NUMERIC_ONLY_TYPES = {"Variability", "Data Distribution", "Shape & Spread"}
 
-# Charts in the Data Vizualization tab: category -> chart -> (vizualize method,
-# column inputs). Each input is (label, kind), where kind is "numeric",
-# "categorical", "any" or "numeric_multi" (several numeric columns).
-# The method is called as method(df, *chosen_columns).
+
+# ── Configuration: charts ────────────────────────────────────────────────────
+# category -> chart -> (vizualize method, column inputs, description).
+# Each input is (label, kind), where kind is "numeric", "categorical", "any"
+# or "numeric_multi" (several numeric columns). The method is called as
+# method(df, *chosen_columns).
 VIZ_CHARTS = {
     "Overview": {
-        "Histogram": ("histo", [("Column", "numeric")]),
-        "Box Plot": ("boxplt", [("Column", "numeric")]),
-        "Bar Chart": ("barchrt", [("Column", "categorical")]),
-        "Pie Chart": ("piechrt", [("Column", "categorical")]),
+        "Histogram": ("histo", [("Column", "numeric")], "How the values of a numeric column are distributed."),
+        "Box Plot": ("boxplt", [("Column", "numeric")], "Median, quartiles and extreme values of a numeric column."),
+        "Bar Chart": ("barchrt", [("Column", "categorical")], "How often each category occurs (top 20)."),
+        "Pie Chart": ("piechrt", [("Column", "categorical")], "Each category's share of the rows (top 10)."),
     },
     "Distribution": {
-        "Density Plot": ("densityplots", [("Column", "numeric")]),
-        "Violin Plot": ("violinplots", [("Column", "numeric")]),
+        "Density Plot": ("densityplots", [("Column", "numeric")], "A smoothed histogram of a numeric column."),
+        "Violin Plot": ("violinplots", [("Column", "numeric")], "The density of a numeric column, drawn as a mirrored shape."),
     },
     "Missing Data": {
-        "Missing Values per Column": ("barplots_na", []),
-        "Missingness Matrix": ("missingness_matrix", []),
-        "Missing Data Correlation": ("heatmaps_na", []),
+        "Missing Values per Column": ("barplots_na", [], "How many values are missing in each column."),
+        "Missingness Matrix": ("missingness_matrix", [], "Where the missing values are, row by row (white = missing)."),
+        "Missing Data Correlation": ("heatmaps_na", [], "Whether values tend to be missing in the same rows across columns."),
     },
     "Relationships": {
-        "Scatter Plot": ("scatterplt", [("X", "numeric"), ("Y", "numeric")]),
+        "Scatter Plot": ("scatterplt", [("X", "numeric"), ("Y", "numeric")], "Each row as a point: how two numeric columns relate."),
         "Bubble Chart": (
             "bubblechrts",
             [("X", "numeric"), ("Y", "numeric"), ("Bubble size", "numeric")],
+            "A scatter plot where a third numeric column sets the bubble size. Interactive.",
         ),
-        "Pair Plot": ("pairplots", [("Columns", "numeric_multi")]),
+        "Pair Plot": ("pairplots", [("Columns", "numeric_multi")], "Scatter plots of every pair of the chosen columns, with histograms."),
     },
     "Categorical": {
-        "Count Plot": ("cnt_plts", [("Column", "categorical")]),
+        "Count Plot": ("cnt_plts", [("Column", "categorical")], "Number of rows in each category (top 20)."),
         "Mean by Category": (
             "barplts_cat",
             [("Category", "categorical"), ("Value", "numeric")],
+            "The average of a numeric column for each category.",
         ),
         "Stacked Bar Chart": (
             "stacked_brplts",
             [("Category", "categorical"), ("Split by", "categorical")],
+            "How the rows of each category split across a second category.",
         ),
     },
     "Multivariate": {
-        "Correlation Heatmap": ("heatmaps_mul", []),
+        "Correlation Heatmap": ("heatmaps_mul", [], "Pearson correlation between every pair of numeric columns."),
         "Facet Grid": (
             "facetgrids",
             [("Facet by", "categorical"), ("X", "numeric"), ("Y", "numeric")],
+            "One scatter plot per category, to compare a relationship across groups.",
         ),
-        "3D Scatter": ("plots_3d", [("X", "numeric"), ("Y", "numeric"), ("Z", "numeric")]),
+        "3D Scatter": (
+            "plots_3d",
+            [("X", "numeric"), ("Y", "numeric"), ("Z", "numeric")],
+            "Three numeric columns in 3D. Interactive: drag to rotate.",
+        ),
     },
     "Time Series": {
-        "Line Chart": ("line_chrts", [("Time / X", "any"), ("Value", "numeric")]),
-        "Area Chart": ("area_chrts", [("Time / X", "any"), ("Value", "numeric")]),
+        "Line Chart": ("line_chrts", [("Time / X", "any"), ("Value", "numeric")], "A numeric column over time (or any ordered column)."),
+        "Area Chart": ("area_chrts", [("Time / X", "any"), ("Value", "numeric")], "A line chart with the area below it filled."),
         "Heatmap": (
             "heatmps_ts",
             [("Rows", "any"), ("Columns", "any"), ("Value", "numeric")],
+            "The average of a numeric column for each combination of two columns, e.g. year × month.",
         ),
-        "Lag Plot": ("lag_plots", [("Column", "numeric")]),
+        "Lag Plot": ("lag_plots", [("Column", "numeric")], "Each value against the next one: patterns suggest the order matters."),
     },
     "Outliers": {
-        "Box Plot": ("outlier_boxplots", [("Column", "numeric")]),
-        "Scatter with ±2σ Thresholds": ("outlier_scatterplots", [("Column", "numeric")]),
-        "Z-Score Histogram": ("outlier_zscore_viz", [("Column", "numeric")]),
-        "IQR Bounds": ("outlier_iqrplots", [("Column", "numeric")]),
+        "Box Plot": ("outlier_boxplots", [("Column", "numeric")], "Points beyond the whiskers are potential outliers."),
+        "Scatter with ±2σ Thresholds": (
+            "outlier_scatterplots",
+            [("Column", "numeric")],
+            "Values more than 2 standard deviations from the mean lie outside the red lines.",
+        ),
+        "Z-Score Histogram": ("outlier_zscore_viz", [("Column", "numeric")], "How many standard deviations each value is from the mean."),
+        "IQR Bounds": ("outlier_iqrplots", [("Column", "numeric")], "Values outside 1.5 × the interquartile range of the quartiles."),
     },
 }
 # numeric columns with at most this many distinct values also count as categorical
 MAX_CATEGORICAL_NUMERIC_VALUES = 20
+# rows shown in the data preview
+PREVIEW_ROWS = 1000
+
+
+# ── Data loading, cleaning and cached computations ───────────────────────────
+@st.cache_data(show_spinner="Reading CSV...")
+def load_csv(file_bytes):
+    # Cached on the file's contents, so reruns don't re-parse the upload
+    return pd.read_csv(io.BytesIO(file_bytes), low_memory=False)
+
+
+@st.cache_data(show_spinner=False)
+def clean_data(df):
+    # NaNImputer trains a model per column, so only ever run it once per dataset
+    return clean(df.copy())
+
+
+def sample_dataset(n=500):
+    """A small made-up sales dataset (with some missing values) to try the app."""
+    rng = np.random.default_rng(42)
+    units = rng.poisson(4, n) + 1
+    unit_price = rng.lognormal(3, 0.6, n).round(2)
+    discount = rng.choice([0, 0.05, 0.1, 0.2], n, p=[0.55, 0.2, 0.15, 0.1])
+    df = pd.DataFrame(
+        {
+            "order_date": pd.date_range("2024-01-01", periods=n, freq="D").strftime("%Y-%m-%d"),
+            "region": rng.choice(["North", "South", "East", "West"], n, p=[0.35, 0.25, 0.25, 0.15]),
+            "category": rng.choice(["Electronics", "Clothing", "Home", "Toys"], n),
+            "units": units,
+            "unit_price": unit_price,
+            "discount": discount,
+            "revenue": (units * unit_price * (1 - discount)).round(2),
+            "rating": rng.integers(1, 6, n).astype(float),
+            "delivery_days": rng.gamma(2, 2, n).round(1),
+        }
+    )
+    for col, share in [("rating", 0.08), ("delivery_days", 0.05), ("region", 0.03)]:
+        df.loc[rng.random(n) < share, col] = np.nan
+    return df
+
+
+# The cached functions below take a `token` that identifies the data (file +
+# original/cleaned); the DataFrame itself is passed as `_df`, which Streamlit
+# doesn't hash, so large datasets aren't re-hashed on every rerun.
+@st.cache_data(show_spinner="Computing statistics...", max_entries=64)
+def compute_stats(token, func_name, _df):
+    return getattr(descriptive_stats(), func_name)(_df)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def column_summary(token, _df):
+    def kind(col):
+        if pd.api.types.is_bool_dtype(col):
+            return "True/False"
+        if pd.api.types.is_numeric_dtype(col):
+            return "Number"
+        if pd.api.types.is_datetime64_any_dtype(col):
+            return "Date/time"
+        return "Text"
+
+    summary = pd.DataFrame(
+        {
+            "Type": [kind(_df[c]) for c in _df.columns],
+            "Missing (%)": (_df.isna().mean() * 100).round(1).to_numpy(),
+            "Unique values": _df.nunique().to_numpy(),
+            "Example": [
+                str(_df[c].dropna().iloc[0]) if _df[c].notna().any() else "" for c in _df.columns
+            ],
+        },
+        index=pd.Index(_df.columns, name="Column"),
+    )
+    totals = {
+        "missing_cells": int(_df.isna().sum().sum()),
+        "duplicate_rows": int(_df.duplicated().sum()),
+    }
+    return summary, totals
+
+
+@st.cache_data(show_spinner="Drawing chart...", max_entries=48)
+def render_chart(token, func_name, columns, _df):
+    """Returns ("image", png bytes), ("plotly", figure) or ("error", message)."""
+    import matplotlib.pyplot as plt
+
+    try:
+        fig = getattr(vizualize(), func_name)(_df, *columns)
+    except Exception as e:  # shown as a message instead of crashing the app
+        return "error", str(e) or type(e).__name__
+    if hasattr(fig, "savefig"):
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+        plt.close(fig)
+        return "image", buf.getvalue()
+    return "plotly", fig
 
 
 def column_options(df, kind):
@@ -169,258 +285,415 @@ def column_options(df, kind):
     return df.columns.tolist()
 
 
-class AutomatorApp:
-    def __init__(self):
-        # Title of the app with logo (in future)
-        st.title("The Automator")
+def looks_like_id(df, col):
+    # identifier columns (e.g. "id", "host_id", or unique integers) make poor
+    # default chart columns
+    name = str(col).lower()
+    if name == "id" or name.endswith(("_id", " id")):
+        return True
+    series = df[col]
+    return pd.api.types.is_integer_dtype(series) and series.is_unique and len(series) > 50
 
-        # CSV file input
-        csv_file = st.file_uploader(label="Upload the CSV file: ", type="csv")
 
-        if csv_file is None:
-            # Forget the previous dataset when the file is removed
-            for key in ("file_id", "uncleaned_df", "cleaned_df"):
-                st.session_state.pop(key, None)
-            st.warning("Please upload a CSV file to proceed.")
-            return
+TIME_WORDS = ("date", "time", "year", "month", "day", "week", "period")
 
-        # Streamlit reruns this script on every interaction, so the data lives
-        # in session_state; it is reset only when a different file is uploaded.
-        file_id = getattr(csv_file, "file_id", None) or (csv_file.name, csv_file.size)
-        if st.session_state.get("file_id") != file_id:
-            st.session_state.file_id = file_id
-            st.session_state.uncleaned_df = load_csv(csv_file.getvalue())
-            st.session_state.cleaned_df = None
 
-        self.uncleaned_df = st.session_state.uncleaned_df
+def good_default(df, col, kind, label):
+    # whether a column makes a sensible default for this kind of chart input
+    if looks_like_id(df, col):
+        return False
+    if kind == "categorical":
+        # few enough categories to read
+        return 2 <= df[col].nunique() <= MAX_CATEGORICAL_NUMERIC_VALUES
+    if kind == "any" and label.startswith("Time"):
+        return any(word in str(col).lower() for word in TIME_WORDS)
+    if kind == "any":
+        # heatmap axes: a handful of distinct values
+        return 2 <= df[col].nunique() <= 30
+    return True
 
-        with st.expander("View Data"):
-            st.dataframe(self.uncleaned_df)
 
-        # button for cleaning the data
-        if st.button("Clean"):
-            st.session_state.cleaned_df = clean_data(self.uncleaned_df)
+def default_index(df, options, position, kind="numeric", label=""):
+    # the `position`-th good option (so X, Y, Z get different columns),
+    # falling back to non-ID columns, then to any column
+    for test in (
+        lambda c: good_default(df, c, kind, label),
+        lambda c: not looks_like_id(df, c),
+        lambda c: True,
+    ):
+        preferred = [i for i, col in enumerate(options) if test(col)]
+        if preferred:
+            return preferred[position % len(preferred)]
+    return None
 
-        self.cleaned_df = st.session_state.cleaned_df
-        if self.cleaned_df is not None:
-            with st.expander("View Cleaned Data"):
-                st.dataframe(self.cleaned_df)
 
-        # Multiple Tabs for Data Analysis
-        tab1, tab2 = st.tabs(["Data Description", "Data Vizualization"])
+def rounded(table, digits=4):
+    # round float columns for display (values stay numeric, so sorting works)
+    floats = table.select_dtypes(include="float").columns
+    return table.round({c: digits for c in floats}) if len(floats) else table
 
-        with tab1:
-            self.data_description(self.cleaned_df, self.uncleaned_df)
 
-        with tab2:
-            self.data_visualization(self.cleaned_df, self.uncleaned_df)
+def download_csv(table, name, key, index=True):
+    st.download_button(
+        "Download CSV",
+        table.to_csv(index=index).encode("utf-8"),
+        file_name=f"{name}.csv",
+        mime="text/csv",
+        icon=":material/download:",
+        key=key,
+    )
 
-    def data_description(self, cleaned_df, unclean_df):
 
-        # adding modules for different stat metrics
-        st.subheader("Data Description")
-        # creating an instance for the desc module
-        d_stats = descriptive_stats()
+# ── Session state ────────────────────────────────────────────────────────────
+DATA_KEYS = ("file_id", "file_name", "raw_df", "cleaned_df", "dataset")
 
-        # Selection panels
-        with st.container(key="desc_stat_selection_panel", border=True):
-            col1, col2 = st.columns(2)
-            ds_type_opt = col1.selectbox("Type", list(STAT_TYPES))
-            metrics = STAT_TYPES[ds_type_opt]["metrics"]
-            ds_metric = col1.selectbox("Metric", ["All", *metrics])
 
-            dataset_choice = col2.segmented_control(
-                "Dataset", options=("Cleaned", "Uncleaned")
+def set_dataset(file_id, name, df):
+    st.session_state.file_id = file_id
+    st.session_state.file_name = name
+    st.session_state.raw_df = df
+    st.session_state.cleaned_df = None
+    st.session_state.dataset = "Original"
+
+
+def clear_dataset():
+    for key in DATA_KEYS:
+        st.session_state.pop(key, None)
+
+
+def use_sample(on):
+    st.session_state.use_sample = on
+
+
+# ── Sidebar ──────────────────────────────────────────────────────────────────
+def sidebar():
+    """Upload / sample, cleaning and dataset choice. Returns True when data is loaded."""
+    with st.sidebar:
+        st.title(":material/precision_manufacturing: The Automator", anchor=False)
+        st.caption("Upload a CSV, clean it, and explore it with statistics and charts.")
+
+        csv_file = st.file_uploader("Upload a CSV file", type="csv")
+
+        if csv_file is not None:
+            st.session_state.use_sample = False
+            file_id = getattr(csv_file, "file_id", None) or (csv_file.name, csv_file.size)
+            if st.session_state.get("file_id") != file_id:
+                try:
+                    df = load_csv(csv_file.getvalue())
+                except Exception as e:
+                    clear_dataset()
+                    st.error(f"Couldn't read this file as a CSV: {e}")
+                    return False
+                set_dataset(file_id, csv_file.name, df)
+        elif st.session_state.get("use_sample"):
+            if st.session_state.get("file_id") != "sample":
+                set_dataset("sample", "Sample sales data", sample_dataset())
+            st.info("Using the sample dataset.", icon=":material/science:")
+            st.button("Close sample data", on_click=use_sample, args=(False,), icon=":material/close:")
+        else:
+            clear_dataset()
+            return False
+
+        cleaning_panel()
+        return True
+
+
+def cleaning_panel():
+    raw = st.session_state.raw_df
+    cleaned = st.session_state.cleaned_df
+
+    st.divider()
+    st.subheader("Cleaning", anchor=False)
+    n_missing = int(raw.isna().sum().sum())
+
+    if cleaned is not None:
+        remaining = int(cleaned.isna().sum().sum())
+        st.success(f"{n_missing - remaining:,} missing values filled in.", icon=":material/check_circle:")
+        dropped = [c for c in raw.columns if c not in cleaned.columns]
+        if dropped:
+            st.caption(f"Columns removed by the imputer: {', '.join(map(str, dropped))}")
+    elif n_missing == 0:
+        st.info("No missing values: nothing to clean.", icon=":material/check:")
+    else:
+        cols_with_missing = int(raw.isna().any().sum())
+        st.write(f"**{n_missing:,}** missing values in **{cols_with_missing}** columns.")
+        if st.button(
+            "Fill missing values",
+            type="primary",
+            icon=":material/auto_fix_high:",
+            help="Uses verstack's NaNImputer, which predicts each missing value from the "
+            "other columns with a machine-learning model. This can take a minute on large files.",
+        ):
+            with st.spinner("Filling missing values... this can take a minute on large files."):
+                try:
+                    st.session_state.cleaned_df = clean_data(raw)
+                except Exception as e:
+                    st.error(f"Cleaning failed: {e}")
+                    return
+            st.session_state.dataset = "Cleaned"
+            st.rerun()
+
+    if cleaned is None:
+        st.session_state.dataset = "Original"
+        return
+    st.radio(
+        "Analyse",
+        ["Original", "Cleaned"],
+        key="dataset",
+        horizontal=True,
+        help="Which version of the data the tabs use.",
+    )
+
+
+def current_data():
+    """The DataFrame the tabs analyse, and a token identifying it for caching."""
+    if st.session_state.dataset == "Cleaned":
+        df = st.session_state.cleaned_df
+    else:
+        df = st.session_state.raw_df
+    return df, (str(st.session_state.file_id), st.session_state.dataset)
+
+
+# ── Pages ────────────────────────────────────────────────────────────────────
+def landing_page():
+    st.title("The Automator", anchor=False)
+    st.markdown("##### Upload a CSV and get descriptive statistics and charts in seconds, without writing code.")
+    st.write("")
+
+    steps = [
+        (":material/upload_file:", "1. Upload", "Add a CSV file in the sidebar."),
+        (":material/auto_fix_high:", "2. Clean", "Fill in missing values automatically with a machine-learning imputer."),
+        (":material/insights:", "3. Explore", "Browse an overview, 7 kinds of statistics and 26 charts."),
+    ]
+    for col, (icon, title, text) in zip(st.columns(3), steps):
+        with col.container(border=True):
+            st.markdown(f"### {icon}")
+            st.markdown(f"**{title}**")
+            st.caption(text)
+
+    st.write("")
+    st.button(
+        "Try it with sample data",
+        type="primary",
+        icon=":material/science:",
+        on_click=use_sample,
+        args=(True,),
+    )
+    st.caption("A small made-up sales dataset, with a few missing values to clean.")
+
+
+def overview_tab(df, token):
+    summary, totals = column_summary(token, df)
+    n_rows, n_cols = df.shape
+    n_numeric = int((summary["Type"] == "Number").sum())
+    missing_pct = totals["missing_cells"] / max(n_rows * n_cols, 1) * 100
+
+    cols = st.columns(5)
+    cols[0].metric("Rows", f"{n_rows:,}", border=True)
+    cols[1].metric("Columns", f"{n_cols:,}", border=True)
+    cols[2].metric("Numeric columns", f"{n_numeric:,}", border=True)
+    cols[3].metric(
+        "Missing values",
+        f"{totals['missing_cells']:,}",
+        help=f"{missing_pct:.1f}% of all cells",
+        border=True,
+    )
+    cols[4].metric("Duplicate rows", f"{totals['duplicate_rows']:,}", border=True)
+    if totals["missing_cells"]:
+        st.caption(f"{missing_pct:.1f}% of all cells are missing. Fill them in from the sidebar.")
+
+    st.subheader("Columns", anchor=False)
+    st.dataframe(
+        summary,
+        column_config={
+            "Missing (%)": st.column_config.ProgressColumn(
+                "Missing (%)", format="%.1f%%", min_value=0, max_value=100
+            ),
+            "Unique values": st.column_config.NumberColumn(format="%d"),
+        },
+    )
+
+    st.subheader("Data preview", anchor=False)
+    if n_rows > PREVIEW_ROWS:
+        st.caption(f"First {PREVIEW_ROWS:,} of {n_rows:,} rows.")
+    st.dataframe(df.head(PREVIEW_ROWS))
+
+
+def statistics_tab(df, token):
+    c1, c2, c3 = st.columns(3)
+    stat_type = c1.selectbox("Statistic", list(STAT_TYPES), key="stat_type")
+    spec = STAT_TYPES[stat_type]
+    metric_names = c2.multiselect(
+        "Metrics", list(spec["metrics"]), key=f"stat_metrics_{stat_type}", placeholder="All metrics"
+    )
+    numeric_only = stat_type in NUMERIC_ONLY_TYPES
+    col_options = column_options(df, "numeric") if numeric_only else df.columns.tolist()
+    columns = c3.multiselect(
+        "Columns",
+        col_options,
+        key=f"stat_cols_{stat_type}",
+        placeholder="All numeric columns" if numeric_only else "All columns",
+    )
+    st.caption(spec["help"])
+
+    # None = every metric
+    metric_cols = None
+    if metric_names:
+        # metrics can share columns (e.g. Min/Max and Five-Number Summary)
+        metric_cols = list(dict.fromkeys(c for name in metric_names for c in spec["metrics"][name]))
+
+    result = compute_stats(token, spec["func"], df)
+    name = stat_type.lower().replace(" & ", "_").replace(" ", "_")
+
+    if stat_type == "Multivariate Relationships":
+        show_relationships(result, metric_names, metric_cols, columns, name)
+    elif stat_type == "Frequency Analysis":
+        show_frequencies(result, metric_cols, columns, name)
+    else:
+        show_table(result, metric_cols, columns, name)
+
+
+def pick_metrics(table, metric_cols, keep=()):
+    # Keep the requested metric columns (plus any identifying columns)
+    if metric_cols is None:
+        return table
+    return table[[*keep, *(c for c in metric_cols if c in table.columns)]]
+
+
+def show_table(table, metric_cols, columns, name):
+    # tables with one row per dataset column
+    if columns:
+        table = table.loc[[c for c in columns if c in table.index]]
+    table = pick_metrics(table, metric_cols)
+    if table.empty:
+        st.info("No results for this selection.", icon=":material/info:")
+        return
+    st.dataframe(rounded(table))
+    download_csv(table, name, key=f"dl_{name}")
+
+
+def show_frequencies(table, metric_cols, columns, name):
+    # one row per (column, value)
+    if columns:
+        table = table[table["Column"].isin(columns)]
+    table = pick_metrics(table, metric_cols, keep=("Column", "Value"))
+    if table.empty:
+        st.info("No values to count for this selection.", icon=":material/info:")
+        return
+    st.caption(f"{len(table):,} rows")
+    st.dataframe(rounded(table, 2), hide_index=True)
+    download_csv(table, name, key=f"dl_{name}", index=False)
+
+
+def show_relationships(result, metric_names, metric_cols, columns, name):
+    pairs, crosstabs = result["pairs"], result["crosstabs"]
+    if columns:
+        pairs = pairs[pairs["Column 1"].isin(columns) | pairs["Column 2"].isin(columns)]
+        crosstabs = {k: v for k, v in crosstabs.items() if k[0] in columns or k[1] in columns}
+
+    want_pairs = not metric_names or any(m != "Crosstab" for m in metric_names)
+    want_crosstabs = not metric_names or "Crosstab" in metric_names
+
+    if want_pairs:
+        st.markdown("**Numeric column pairs**")
+        if pairs.empty:
+            st.info("Correlation and covariance need at least two numeric columns.", icon=":material/info:")
+        else:
+            # strongest relationships first
+            pairs = pairs.sort_values("Pearson", key=lambda s: s.abs(), ascending=False, na_position="last")
+            st.caption("Sorted by the strength of the Pearson correlation; click a header to re-sort.")
+            table = pick_metrics(pairs, metric_cols, keep=("Column 1", "Column 2"))
+            st.dataframe(
+                rounded(table),
+                hide_index=True,
+                column_config={
+                    m: st.column_config.NumberColumn(help="From -1 to 1: strength and direction of the relationship")
+                    for m in ("Pearson", "Spearman", "Kendall")
+                },
             )
-            source = {"Cleaned": cleaned_df, "Uncleaned": unclean_df}.get(dataset_choice)
+            download_csv(table, name, key=f"dl_{name}", index=False)
 
-            ds_cols_options = []
-            if source is not None:
-                if ds_type_opt in NUMERIC_ONLY_TYPES:
-                    ds_cols_options = source.select_dtypes(include="number").columns.tolist()
-                else:
-                    ds_cols_options = source.columns.tolist()
-                ds_cols_options.insert(0, "All")
-            ds_cols = col2.selectbox("Columns", ds_cols_options)
-
-            ds_submit = st.button("Submit")
-
-        if dataset_choice == "Cleaned" and cleaned_df is None:
-            st.info("Press 'Clean' above to generate the cleaned dataset.")
-
-        if ds_submit:
-            if dataset_choice is None:
-                st.warning("Choose a dataset (Cleaned or Uncleaned) first.")
-                return
-            if dataset_choice == "Cleaned" and cleaned_df is None:
-                st.warning("The data hasn't been cleaned yet. Press 'Clean' first.")
-                return
-
-            df = source
-            column = ds_cols or "All"
-            # None = show every metric
-            metric_cols = None if ds_metric == "All" else metrics[ds_metric]
-
-            st.caption(f"{ds_type_opt} · {ds_metric} · {dataset_choice} data · {column}")
-            stat_func = getattr(d_stats, STAT_TYPES[ds_type_opt]["func"])
-
-            if ds_type_opt == "Multivariate Relationships":
-                self.show_relationships(stat_func(df), ds_metric, metric_cols, column)
-            elif ds_type_opt == "Frequency Analysis":
-                self.show_frequencies(stat_func(df), metric_cols, column)
-            elif ds_type_opt == "Dataset Description":
-                if ds_metric in ("All", "Dimensions"):
-                    st.dataframe(d_stats.dimensions(df), hide_index=True)
-                if ds_metric != "Dimensions":
-                    self.show_table(stat_func(df), metric_cols, column)
-            else:
-                self.show_table(stat_func(df), metric_cols, column)
-
-    @staticmethod
-    def pick_metrics(table, metric_cols, keep=()):
-        # Keep the requested metric columns (plus any identifying columns)
-        if metric_cols is None:
-            return table
-        return table[[*keep, *(c for c in metric_cols if c in table.columns)]]
-
-    def show_table(self, table, metric_cols, column):
-        # tables with one row per dataset column
-        if column != "All":
-            if column not in table.index:
-                st.info(f"No results for '{column}' (it may not be numeric).")
-                return
-            table = table.loc[[column]]
-        table = self.pick_metrics(table, metric_cols)
-        if table.empty:
-            st.info("No results for this selection.")
-            return
-        st.dataframe(table)
-
-    def show_frequencies(self, table, metric_cols, column):
-        # one row per (column, value)
-        if column != "All":
-            table = table[table["Column"] == column]
-        table = self.pick_metrics(table, metric_cols, keep=("Column", "Value"))
-        if table.empty:
-            st.info("No values to count for this selection.")
-            return
-        st.dataframe(table, hide_index=True)
-
-    def show_relationships(self, result, ds_metric, metric_cols, column):
-        pairs, crosstabs = result["pairs"], result["crosstabs"]
-        if column != "All":
-            pairs = pairs[(pairs["Column 1"] == column) | (pairs["Column 2"] == column)]
-            crosstabs = {k: v for k, v in crosstabs.items() if column in k}
-
-        if ds_metric != "Crosstab":
-            if pairs.empty:
-                st.info("Correlation and covariance need at least two numeric columns.")
-            else:
-                st.dataframe(
-                    self.pick_metrics(pairs, metric_cols, keep=("Column 1", "Column 2")),
-                    hide_index=True,
-                )
-
-        if ds_metric in ("All", "Crosstab"):
-            if not crosstabs:
-                limit = descriptive_stats.CROSSTAB_MAX_CATEGORIES
-                if column != "All":
-                    st.info(
-                        f"No crosstabs for '{column}': crosstabs only use categorical "
-                        f"columns with 2-{limit} categories."
-                    )
-                else:
-                    st.info(
-                        "Crosstabs need at least two categorical columns with "
-                        f"2-{limit} categories each."
-                    )
-            for (col_a, col_b), table in crosstabs.items():
-                st.caption(f"Crosstab: {col_a} × {col_b}")
+    if want_crosstabs:
+        st.markdown("**Crosstabs**")
+        if not crosstabs:
+            st.info(
+                "Crosstabs need at least two categorical columns with "
+                f"2-{descriptive_stats.CROSSTAB_MAX_CATEGORIES} categories each.",
+                icon=":material/info:",
+            )
+        for i, ((col_a, col_b), table) in enumerate(crosstabs.items()):
+            with st.expander(f"{col_a} × {col_b}", expanded=i == 0):
                 st.dataframe(table)
 
 
-    def data_visualization(self, cleaned_df, unclean_df):
-        st.subheader("Data Vizualization")
+def visualize_tab(df, token):
+    left, right = st.columns([1, 2.6], gap="large")
 
-        with st.container(key="viz_selection_panel", border=True):
-            col1, col2 = st.columns(2)
-            category = col1.selectbox("Category", list(VIZ_CHARTS), key="viz_category")
-            chart = col1.selectbox("Chart", list(VIZ_CHARTS[category]), key="viz_chart")
-            func_name, inputs = VIZ_CHARTS[category][chart]
+    with left:
+        category = st.selectbox("Category", list(VIZ_CHARTS), key="viz_category")
+        chart = st.selectbox("Chart", list(VIZ_CHARTS[category]), key=f"viz_chart_{category}")
+        func_name, inputs, description = VIZ_CHARTS[category][chart]
+        st.caption(description)
 
-            dataset_choice = col2.segmented_control(
-                "Dataset", options=("Cleaned", "Uncleaned"), default="Uncleaned", key="viz_dataset"
-            )
-            source = {"Cleaned": cleaned_df, "Uncleaned": unclean_df}.get(dataset_choice)
+        chosen = []
+        for i, (label, kind) in enumerate(inputs):
+            options = column_options(df, kind)
+            key = f"viz_{func_name}_{label}"
+            if kind == "numeric_multi":
+                default = [c for c in options if not looks_like_id(df, c)][:4]
+                chosen.append(tuple(st.multiselect(label, options, default=default, key=key)))
+            else:
+                index = default_index(df, options, i, kind, label)
+                chosen.append(st.selectbox(label, options, index=index, key=key))
 
-            chosen = []
-            if source is not None:
-                for i, (label, kind) in enumerate(inputs):
-                    options = column_options(source, kind)
-                    key = f"viz_{func_name}_{label}"
-                    if kind == "numeric_multi":
-                        chosen.append(
-                            col2.multiselect(label, options, default=options[:4], key=key)
-                        )
-                    else:
-                        # different default column for each input (X, Y, Z...)
-                        index = i if i < len(options) else 0
-                        chosen.append(
-                            col2.selectbox(label, options, index=index if options else None, key=key)
-                        )
-            plot = st.button("Plot", key="viz_plot")
-
-        if dataset_choice == "Cleaned" and cleaned_df is None:
-            st.info("Press 'Clean' above to generate the cleaned dataset.")
-            return
-        if source is None:
-            st.info("Choose a dataset to plot.")
-            return
+    with right:
         if any(c is None for c in chosen):
-            st.info(f"This dataset has no suitable columns for a {chart}.")
+            st.info(f"This dataset has no suitable columns for a {chart.lower()}.", icon=":material/info:")
             return
-
-        # The chart is kept in session_state so it stays on screen across reruns,
-        # and is shown only while the selection it was made for is unchanged.
-        selection = (
-            st.session_state.get("file_id"),
-            dataset_choice,
-            func_name,
-            tuple(tuple(c) if isinstance(c, list) else c for c in chosen),
-        )
-        if plot:
-            st.session_state.viz_result = self.make_chart(source, func_name, chosen, selection)
-
-        result = st.session_state.get("viz_result")
-        if result is None or result["selection"] != selection:
-            return
-        if result["error"]:
-            st.error(f"Couldn't draw this chart: {result['error']}")
-        elif result["kind"] == "plotly":
-            st.plotly_chart(result["chart"])
+        kind, output = render_chart(token, func_name, tuple(chosen), df)
+        if kind == "error":
+            st.warning(f"Couldn't draw this chart: {output}", icon=":material/warning:")
+        elif kind == "plotly":
+            st.plotly_chart(output, key=f"plotly_{func_name}")
         else:
-            st.image(result["chart"])
+            st.image(output)
+            st.download_button(
+                "Download PNG",
+                output,
+                file_name=f"{func_name}.png",
+                mime="image/png",
+                icon=":material/download:",
+                key=f"dl_png_{func_name}",
+            )
 
-    @staticmethod
-    def make_chart(df, func_name, chosen, selection):
-        result = {"selection": selection, "kind": None, "chart": None, "error": None}
-        try:
-            with st.spinner("Drawing chart..."):
-                fig = getattr(vizualize(), func_name)(df, *chosen)
-        except Exception as e:  # show the problem instead of crashing the app
-            result["error"] = str(e) or type(e).__name__
-            return result
 
-        if hasattr(fig, "savefig"):
-            # matplotlib: render once to PNG and free the figure
-            buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
-            plt.close(fig)
-            result.update(kind="image", chart=buf.getvalue())
-        else:
-            result.update(kind="plotly", chart=fig)
-        return result
+def main():
+    st.set_page_config(
+        page_title="The Automator",
+        page_icon=":material/precision_manufacturing:",
+        layout="wide",
+    )
+    if not sidebar():
+        landing_page()
+        return
+
+    df, token = current_data()
+    st.title(st.session_state.file_name, anchor=False)
+    st.caption(
+        f"{df.shape[0]:,} rows × {df.shape[1]:,} columns · "
+        f"{st.session_state.dataset.lower()} data"
+    )
+
+    overview, statistics, visualize = st.tabs(
+        [":material/table_view: Overview", ":material/functions: Statistics", ":material/bar_chart: Visualize"]
+    )
+    with overview:
+        overview_tab(df, token)
+    with statistics:
+        statistics_tab(df, token)
+    with visualize:
+        visualize_tab(df, token)
 
 
 if __name__ == "__main__":
-    AutomatorApp()
+    main()
