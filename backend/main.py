@@ -4,7 +4,7 @@
 #   sidebar  : load data (a file, a link, an API, a database, pasted cells or
 #              the sample data), clean it, choose which
 #              version of the data (original / cleaned) the tabs analyse
-#   tabs     : Overview | Statistics | Visualize | Outliers | Model
+#   tabs     : Overview | Statistics | Visualize | Outliers | Model | Dashboard
 #
 # Streamlit reruns this script on every interaction, so the data lives in
 # st.session_state and the expensive steps (reading, cleaning, statistics,
@@ -469,6 +469,7 @@ def set_dataset(file_id, name, df):
     st.session_state.raw_df = df
     st.session_state.cleaned_df = None
     st.session_state.dataset = "Original"
+    prune_dashboard(df)
 
 
 def clear_dataset():
@@ -1377,7 +1378,8 @@ def landing_page():
          "Sheet, an API or a database."),
         (":material/auto_fix_high:", "2. Clean", "Fill in missing values automatically with a machine-learning imputer."),
         (":material/insights:", "3. Explore", "Browse an overview, 7 kinds of statistics, 26 charts and 14 outlier detection methods."),
-        (":material/model_training:", "4. Predict", "Train and compare machine-learning models, then predict new rows."),
+        (":material/model_training:", "4. Predict & share", "Train and compare machine-learning models, and "
+         "share your findings as an interactive dashboard."),
     ]
     for col, (icon, title, text) in zip(st.columns(4), steps):
         with col.container(border=True):
@@ -1471,6 +1473,9 @@ def statistics_tab(df, token):
         show_frequencies(result, metric_cols, columns, name)
     else:
         show_table(result, metric_cols, columns, name)
+    title = stat_type + (f": {', '.join(metric_names)}" if metric_names else "")
+    dashboard_button({"kind": "stat", "stat_type": stat_type, "metrics": tuple(metric_names),
+                      "columns": tuple(columns), "title": title, "width": "full"}, key="dash_add_stat")
 
 
 def pick_metrics(table, metric_cols, keep=()):
@@ -1579,18 +1584,23 @@ def visualize_tab(df, token):
         kind, output = render_chart(token, func_name, tuple(chosen), current_theme(), df)
         if kind == "error":
             st.warning(f"Couldn't draw this chart: {output}", icon=":material/warning:")
+            return
         elif kind == "plotly":
             st.plotly_chart(output, key=f"plotly_{func_name}")
         else:
             st.image(output)
-            st.download_button(
-                "Download PNG",
-                output,
-                file_name=f"{func_name}.png",
-                mime="image/png",
-                icon=":material/download:",
-                key=f"dl_png_{func_name}",
-            )
+        with st.container(horizontal=True):
+            if kind == "image":
+                st.download_button(
+                    "Download PNG",
+                    output,
+                    file_name=f"{func_name}.png",
+                    mime="image/png",
+                    icon=":material/download:",
+                    key=f"dl_png_{func_name}",
+                )
+            dashboard_button({"kind": "chart", "func": func_name, "columns": tuple(chosen),
+                              "title": chart_title(chart, chosen)}, key=f"dash_add_{func_name}")
 
 
 OUTLIER_FAMILIES = {
@@ -1647,6 +1657,13 @@ def outliers_tab(df, token):
             st.warning(f"Couldn't run {method}: {result}", icon=":material/warning:")
             return
         show_outlier_result(df, result, family)
+        if family == "multi_column" and len(result.columns) >= 2:
+            chart_columns = (st.session_state.get("out_chart_x"), st.session_state.get("out_chart_y"))
+        else:
+            chart_columns = (None, st.session_state.get("out_chart_col"))
+        dashboard_button({"kind": "outliers", "method": method, "columns": tuple(columns),
+                          "params": tuple(sorted(params.items())), "chart_columns": chart_columns,
+                          "title": f"Outliers: {method}", "width": "full"}, key="dash_add_outliers")
 
 
 def unused_name(name, existing):
@@ -1992,6 +2009,8 @@ def show_model_results(result):
     st.caption("Importance: how much the test score drops when a column's values are shuffled. "
                "Near zero means the model barely uses the column.")
 
+    dashboard_button({"kind": "model", "title": f"Predicting {result.target}", "width": "full"},
+                     key="dash_add_model")
     d1, d2 = st.columns(2)
     download_csv(frame, "test_predictions", key="dl_test_predictions", index=False,
                  label="Download test predictions", container=d1)
@@ -2107,16 +2126,594 @@ def feature_input(col, kind, source, key):
     return st.selectbox(label, options, index=0, key=key)
 
 
+# ── Dashboard ────────────────────────────────────────────────────────────────
+# The dashboard is a list of items in st.session_state.dash_items: recipes,
+# not results ({"kind": "chart", "func": "histo", "columns": ("Revenue",)}...).
+# They are drawn with the current data whenever the dashboard is shown or
+# exported, so it stays up to date after cleaning, a refresh, or loading a
+# newer file with the same columns. Kinds:
+#   kpis, columns, sample, text, chart, stat, outliers, model
+DASH_KINDS = {
+    "kpis": (":material/speed:", "Key figures"),
+    "columns": (":material/view_column:", "Column summary"),
+    "sample": (":material/table_rows:", "Data sample"),
+    "text": (":material/notes:", "Text"),
+    "chart": (":material/bar_chart:", "Chart"),
+    "stat": (":material/functions:", "Statistics"),
+    "outliers": (":material/scatter_plot:", "Outliers"),
+    "model": (":material/model_training:", "Model results"),
+}
+DASH_SAMPLE_ROWS = 20
+DASH_OUTLIER_ROWS = 20
+DASH_MAX_CROSSTABS = 6
+LAYOUT_VERSION = 1
+# what makes two items the same (title and width are presentation)
+DASH_IDENTITY = ("kind", "func", "columns", "stat_type", "metrics", "method", "params", "chart_columns")
+
+
+def dash_items():
+    if "dash_items" not in st.session_state:
+        st.session_state.dash_items = []
+    return st.session_state.dash_items
+
+
+def item_identity(item):
+    return tuple((k, repr(item.get(k))) for k in DASH_IDENTITY)
+
+
+def on_dashboard(item):
+    if item["kind"] == "text":
+        return False
+    identity = item_identity(item)
+    return any(item_identity(other) == identity for other in dash_items())
+
+
+def add_to_dashboard(item, toast=True):
+    st.session_state.dash_next_id = st.session_state.get("dash_next_id", 0) + 1
+    item = {"width": "half", **item, "id": st.session_state.dash_next_id}
+    dash_items().append(item)
+    if toast:
+        st.toast(f"Added to the dashboard: {item['title'] or DASH_KINDS[item['kind']][1]}",
+                 icon=":material/dashboard:")
+
+
+def dashboard_button(item, key, container=st):
+    """An "Add to dashboard" button, or a note that the item is already on it."""
+    if on_dashboard(item):
+        container.button("On the dashboard", icon=":material/check:", key=key, disabled=True,
+                         help="Find it in the Dashboard tab.")
+    else:
+        container.button("Add to dashboard", icon=":material/dashboard_customize:", key=key,
+                         on_click=add_to_dashboard, args=(item,),
+                         help="Collect charts, tables and results in the Dashboard tab, then download "
+                         "them as one interactive HTML file or an Excel workbook.")
+
+
+def item_columns(item):
+    """The data columns an item needs."""
+    columns = []
+    for col in item.get("columns") or ():
+        columns.extend(col if isinstance(col, (tuple, list)) else [col])
+    columns.extend(c for c in item.get("chart_columns") or () if c is not None)
+    return columns
+
+
+def prune_dashboard(df):
+    """New data: drop items whose columns aren't in it (the rest still apply)."""
+    items = dash_items()
+    keep = [item for item in items if all(c in df.columns for c in item_columns(item))]
+    if len(keep) < len(items):
+        st.session_state.dash_pruned = len(items) - len(keep)
+    st.session_state.dash_items = keep
+
+
+def chart_title(chart, columns):
+    names = []
+    for col in columns:
+        names.extend(col if isinstance(col, (tuple, list)) else [col])
+    return f"{chart}: {', '.join(map(str, names))}" if names else chart
+
+
+# ── Drawing items as cards ───────────────────────────────────────────────────
+def build_card(item, df, token, theme, run=None):
+    """The dashboard.Card for an item, drawn with the current data (run: the
+    latest model training run, for model items)."""
+    from modules.dashboard import Block, Card
+
+    default_title = "" if item["kind"] == "text" else DASH_KINDS[item["kind"]][1]
+    card = Card(title=item.get("title") or default_title, width=item.get("width", "half"))
+    missing = [c for c in item_columns(item) if c not in df.columns]
+    if missing:
+        card.skipped = f"Not in this data: {', '.join(map(str, missing))}."
+        return card
+    kind = item["kind"]
+    if kind == "kpis":
+        summary, totals = column_summary(token, df)
+        n_rows, n_cols = df.shape
+        missing_pct = totals["missing_cells"] / max(n_rows * n_cols, 1) * 100
+        card.blocks.append(Block("kpis", [
+            ("Rows", f"{n_rows:,}", ""),
+            ("Columns", f"{n_cols:,}", ""),
+            ("Numeric columns", f"{int((summary['Type'] == 'Number').sum()):,}", ""),
+            ("Missing values", f"{totals['missing_cells']:,}", f"{missing_pct:.1f}% of all cells"),
+            ("Duplicate rows", f"{totals['duplicate_rows']:,}", ""),
+        ]))
+    elif kind == "columns":
+        summary, _ = column_summary(token, df)
+        card.blocks.append(Block("table", summary, index=True))
+    elif kind == "sample":
+        card.blocks.append(Block("table", df.head(DASH_SAMPLE_ROWS),
+                                 caption=f"First {min(DASH_SAMPLE_ROWS, len(df))} of {len(df):,} rows."))
+    elif kind == "text":
+        card.blocks.append(Block("text", item.get("text", "")))
+    elif kind == "chart":
+        status, output = render_chart(token, item["func"], tuple(item["columns"]), theme, df)
+        if status == "error":
+            card.skipped = f"Couldn't draw this chart: {output}"
+        else:
+            card.blocks.append(Block("plotly" if status == "plotly" else "image", output, caption=item.get("note", "")))
+    elif kind == "stat":
+        card.blocks.extend(stat_blocks(item, df, token))
+        if not card.blocks:
+            card.skipped = "No results for this selection."
+    elif kind == "outliers":
+        outlier_blocks(card, item, df, token, theme)
+    elif kind == "model":
+        model_blocks(card, token, theme, run)
+    return card
+
+
+def stat_blocks(item, df, token):
+    from modules.dashboard import Block
+
+    stat_type = item["stat_type"]
+    spec = STAT_TYPES[stat_type]
+    metric_names, columns = list(item.get("metrics") or ()), list(item.get("columns") or ())
+    metric_cols = list(dict.fromkeys(c for n in metric_names for c in spec["metrics"][n])) if metric_names else None
+    result = compute_stats(token, spec["func"], df)
+    if stat_type == "Multivariate Relationships":
+        blocks = []
+        pairs, crosstabs = result["pairs"], result["crosstabs"]
+        if columns:
+            pairs = pairs[pairs["Column 1"].isin(columns) | pairs["Column 2"].isin(columns)]
+            crosstabs = {k: v for k, v in crosstabs.items() if k[0] in columns or k[1] in columns}
+        if (not metric_names or any(m != "Crosstab" for m in metric_names)) and not pairs.empty:
+            pairs = pairs.sort_values("Pearson", key=lambda s: s.abs(), ascending=False, na_position="last")
+            blocks.append(Block("table", rounded(pick_metrics(pairs, metric_cols, keep=("Column 1", "Column 2"))),
+                                title="Numeric column pairs", caption="Strongest relationships first."))
+        if not metric_names or "Crosstab" in metric_names:
+            for (col_a, col_b), table in list(crosstabs.items())[:DASH_MAX_CROSSTABS]:
+                blocks.append(Block("table", table, title=f"{col_a} × {col_b}", index=True))
+        return blocks
+    if stat_type == "Frequency Analysis":
+        table = result[result["Column"].isin(columns)] if columns else result
+        table = pick_metrics(table, metric_cols, keep=("Column", "Value"))
+        return [Block("table", rounded(table, 2))] if not table.empty else []
+    table = result.loc[[c for c in columns if c in result.index]] if columns else result
+    table = pick_metrics(table, metric_cols)
+    return [Block("table", rounded(table), index=True)] if not table.empty else []
+
+
+def outlier_blocks(card, item, df, token, theme):
+    from modules.dashboard import Block
+
+    method, family = item["method"], OUTLIER_METHODS[item["method"]]["family"]
+    status, result = detect_outliers(token, method, tuple(item["columns"]), tuple(item["params"]), df)
+    if status == "error":
+        card.skipped = f"Couldn't run {method}: {result}"
+        return
+    n_checked, n_out = int(result.evaluated.sum()), int(result.is_outlier.sum())
+    card.blocks.append(Block("kpis", [
+        ("Rows checked", f"{n_checked:,}", ""),
+        ("Outlier rows", f"{n_out:,}", ""),
+        ("Share of rows", f"{n_out / max(n_checked, 1):.1%}", ""),
+    ], caption=f"{method} on {', '.join(map(str, item['columns']))}. Threshold: {result.threshold}."))
+    x_col, y_col = (list(item.get("chart_columns") or ()) + [None, None])[:2]
+    if y_col not in result.columns:
+        x_col, y_col = (None, result.columns[0]) if family == "per_column" or len(result.columns) < 2 \
+            else (result.columns[0], result.columns[1])
+    flags = result.is_outlier if family == "multi_column" else result.flags[y_col]
+    card.blocks.append(Block("plotly", vizualize(theme).outlier_overview(df, flags, x_col, y_col)))
+    if n_out:
+        table = df[result.is_outlier].copy()
+        score_col = unused_name("Outlier score", table.columns)
+        table.insert(0, score_col, result.score[result.is_outlier].round(4))
+        table = table.sort_values(score_col, ascending=False).head(DASH_OUTLIER_ROWS)
+        card.blocks.append(Block("table", table, title="Most unusual rows",
+                                 caption=f"The {len(table):,} highest-scoring of {n_out:,} outlier rows."))
+
+
+def model_blocks(card, token, theme, run):
+    from modules.dashboard import Block
+
+    if run is None:
+        card.skipped = "No model trained yet: train one in the Model tab."
+        return
+    result = run["result"]
+    task, main = result.task, result.main_metric
+    level = {"good": "ok", "no_signal": "bad"}.get(result.diagnosis.status, "warn")
+    text = (f"**{result.model_name}{' (tuned)' if result.tuned_params else ''}** predicts "
+            f"**{result.target}** ({TASK_LABELS[task].lower()}): {main} {result.test_score:.3f} on "
+            f"{result.n_test:,} test rows (baseline {result.baseline[main]:.3f}).\n\n"
+            f"**{result.diagnosis.title}.** {result.diagnosis.advice}")
+    card.blocks.append(Block("alert", (level, text)))
+    if run["config"]["token"] != token:
+        card.blocks.append(Block("note", "Trained on an earlier version of the data."))
+    kpis = []
+    for name in modeltrainer.METRICS[task]:
+        value, base = result.metrics[name], result.baseline[name]
+        shown = "–" if not np.isfinite(value) else (
+            f"{value:,.4g}" if name in modeltrainer.LOWER_IS_BETTER else f"{value:.3f}")
+        kpis.append((name, shown, f"Baseline {base:.3f}" if np.isfinite(base) else ""))
+    card.blocks.append(Block("kpis", kpis))
+    card.blocks.append(Block("table", rounded(result.leaderboard, 3), title="Model comparison"))
+    viz, frame = vizualize(theme), result.test_frame
+    if task == "classification":
+        card.blocks.append(Block("plotly", viz.confusion_matrix(frame["Actual"], frame["Predicted"])))
+        if len(result.classes) == 2:
+            positive = result.classes[1]
+            actual_positive = frame["Actual"].astype(str).to_numpy() == str(positive)
+            if 0 < actual_positive.sum() < len(actual_positive):
+                card.blocks.append(Block("plotly", viz.roc_curve(actual_positive, result.test_proba[:, 1], positive)))
+    else:
+        card.blocks.append(Block("plotly", viz.predicted_vs_actual(frame["Actual"], frame["Predicted"])))
+    card.blocks.append(Block("plotly", viz.feature_importance(result.importance),
+                             caption="How much the test score drops when a column's values are shuffled."))
+
+
+# ── Suggested dashboard ──────────────────────────────────────────────────────
+def suggested_items(df):
+    """A starting dashboard: key figures, a few charts picked from the columns."""
+    items = [{"kind": "kpis", "title": "Key figures", "width": "full"}]
+    numeric = [c for c in column_options(df, "numeric") if not looks_like_id(df, c)]
+    categorical = [c for c in column_options(df, "categorical")
+                   if good_default(df, c, "categorical", "") and c not in numeric]
+    dates = [c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
+    if dates and numeric:
+        items.append({"kind": "chart", "func": "line_chrts", "columns": (dates[0], numeric[0]),
+                      "title": f"{numeric[0]} over time", "width": "full"})
+    for col in numeric[:2]:
+        items.append({"kind": "chart", "func": "histo", "columns": (col,), "title": chart_title("Histogram", [col])})
+    for col in categorical[:2]:
+        items.append({"kind": "chart", "func": "barchrt", "columns": (col,), "title": chart_title("Bar Chart", [col])})
+    if categorical and numeric:
+        items.append({"kind": "chart", "func": "barplts_cat", "columns": (categorical[0], numeric[0]),
+                      "title": f"Average {numeric[0]} by {categorical[0]}"})
+    if len(numeric) >= 3:
+        items.append({"kind": "chart", "func": "heatmaps_mul", "columns": (), "title": "Correlation Heatmap"})
+    if df.isna().any().any():
+        items.append({"kind": "chart", "func": "barplots_na", "columns": (), "title": "Missing Values per Column"})
+    items.append({"kind": "columns", "title": "Column summary", "width": "full"})
+    # an odd half-width card at the end would leave a gap: widen the last one
+    halves = [i for i, item in enumerate(items) if item.get("width", "half") == "half"]
+    if len(halves) % 2:
+        items[halves[-1]]["width"] = "full"
+    return items
+
+
+def use_suggested(df):
+    for item in suggested_items(df):
+        if not on_dashboard(item):
+            add_to_dashboard(item, toast=False)
+
+
+# ── Editing the list ─────────────────────────────────────────────────────────
+def move_item(index, step):
+    items = dash_items()
+    j = index + step
+    if 0 <= j < len(items):
+        items[index], items[j] = items[j], items[index]
+
+
+def remove_item(index):
+    dash_items().pop(index)
+
+
+def toggle_width(index):
+    item = dash_items()[index]
+    item["width"] = "half" if item.get("width") == "full" else "full"
+
+
+def sync_item(item_id, field_name):
+    value = st.session_state.get(f"dashw_{field_name}_{item_id}", "")
+    for item in dash_items():
+        if item["id"] == item_id:
+            item[field_name] = value
+
+
+def clear_dashboard():
+    st.session_state.dash_items = []
+
+
+def item_editor(index, item, count):
+    icon, label = DASH_KINDS[item["kind"]]
+    with st.container(border=True):
+        key = f"dashw_title_{item['id']}"
+        if key not in st.session_state:
+            st.session_state[key] = item.get("title", "")
+        st.text_input(f"{icon} {label}", key=key, on_change=sync_item, args=(item["id"], "title"),
+                      placeholder="Title (optional)" if item["kind"] == "text" else label)
+        if item["kind"] == "text":
+            text_key = f"dashw_text_{item['id']}"
+            if text_key not in st.session_state:
+                st.session_state[text_key] = item.get("text", "")
+            st.text_area("Text", key=text_key, on_change=sync_item, args=(item["id"], "text"), height=90,
+                         label_visibility="collapsed", placeholder="Notes, findings, a heading... (Markdown)")
+        with st.container(horizontal=True, gap="small", horizontal_alignment="right"):
+            full = item.get("width") == "full"
+            st.button(":material/width_normal:" if full else ":material/width_full:", key=f"dash_w_{item['id']}",
+                      type="tertiary", on_click=toggle_width, args=(index,),
+                      help="Make it half width" if full else "Make it full width")
+            st.button(":material/arrow_upward:", key=f"dash_up_{item['id']}", type="tertiary",
+                      on_click=move_item, args=(index, -1), disabled=index == 0, help="Move up")
+            st.button(":material/arrow_downward:", key=f"dash_down_{item['id']}", type="tertiary",
+                      on_click=move_item, args=(index, 1), disabled=index == count - 1, help="Move down")
+            st.button(":material/delete:", key=f"dash_rm_{item['id']}", type="tertiary",
+                      on_click=remove_item, args=(index,), help="Remove")
+
+
+def add_menu(df):
+    with st.popover("Add", icon=":material/add:", width="stretch"):
+        for kind in ("kpis", "columns", "sample"):
+            icon, label = DASH_KINDS[kind]
+            item = {"kind": kind, "title": label, "width": "full"}
+            st.button(label, icon=icon, key=f"dash_add_{kind}", on_click=add_to_dashboard, args=(item,),
+                      disabled=on_dashboard(item), width="stretch")
+        st.button("Text or heading", icon=DASH_KINDS["text"][0], key="dash_add_text", width="stretch",
+                  on_click=add_to_dashboard, args=({"kind": "text", "title": "", "text": "", "width": "full"},))
+        st.button("Suggested charts", icon=":material/auto_awesome:", key="dash_add_suggested", width="stretch",
+                  on_click=use_suggested, args=(df,))
+        st.caption("Charts, statistics, outliers and model results: use **Add to dashboard** in their tabs.")
+
+
+# ── Layout files ─────────────────────────────────────────────────────────────
+def layout_json():
+    import json
+
+    items = [{k: v for k, v in item.items() if k != "id"} for item in dash_items()]
+    return json.dumps({"automator_dashboard": LAYOUT_VERSION, "title": st.session_state.get("dash_title", ""),
+                       "description": st.session_state.get("dash_description", ""), "items": items},
+                      indent=2, default=list)
+
+
+def load_layout():
+    import json
+
+    upload = st.session_state.get("dash_layout_file")
+    if upload is None:
+        return
+    try:
+        layout = json.loads(upload.getvalue())
+        if not isinstance(layout, dict) or "automator_dashboard" not in layout:
+            raise ValueError("this isn't a dashboard layout saved by The Automator.")
+        items = []
+        for raw in layout.get("items", []):
+            if not isinstance(raw, dict) or raw.get("kind") not in DASH_KINDS:
+                continue
+            item = {k: v for k, v in raw.items() if isinstance(k, str)}
+            for name in ("columns", "params", "metrics", "chart_columns"):
+                if isinstance(item.get(name), list):
+                    item[name] = tuple(tuple(v) if isinstance(v, list) else v for v in item[name])
+            if item["kind"] == "chart" and item.get("func") not in CHART_FUNCS:
+                continue
+            if item["kind"] == "stat" and item.get("stat_type") not in STAT_TYPES:
+                continue
+            if item["kind"] == "outliers" and item.get("method") not in OUTLIER_METHODS:
+                continue
+            items.append(item)
+    except (ValueError, UnicodeDecodeError) as e:
+        st.session_state.dash_layout_error = f"Couldn't load the layout: {e}"
+        return
+    st.session_state.dash_items = []
+    for item in items:
+        add_to_dashboard(item, toast=False)
+    st.session_state.dash_title = str(layout.get("title", ""))[:200]
+    st.session_state.dash_description = str(layout.get("description", ""))[:5000]
+    st.session_state.pop("dash_layout_error", None)
+    st.toast(f"Layout loaded: {len(items)} items.", icon=":material/dashboard:")
+
+
+CHART_FUNCS = {spec[0] for charts in VIZ_CHARTS.values() for spec in charts.values()}
+
+
+# ── The tab ──────────────────────────────────────────────────────────────────
+def dashboard_title():
+    return (st.session_state.get("dash_title") or "").strip() or str(st.session_state.file_name)
+
+
+def dashboard_meta(df):
+    return [f"Data: {st.session_state.file_name}",
+            f"{df.shape[0]:,} rows × {df.shape[1]:,} columns",
+            f"{st.session_state.dataset.lower()} data"]
+
+
+def export_snapshot(df, token):
+    """Everything an export needs. Downloads are built when clicked, outside
+    this script run (no st.session_state there), so they get a copy."""
+    return {
+        "df": df, "token": token, "items": [dict(item) for item in dash_items()],
+        "run": st.session_state.get(MODEL_RUN), "title": dashboard_title(),
+        "description": st.session_state.get("dash_description", ""), "meta": dashboard_meta(df),
+        "theme": (st.session_state.get("dash_theme") or "Light").lower(),
+        "small": bool(st.session_state.get("dash_small")),
+        "include_data": bool(st.session_state.get("dash_include_data")),
+        "data_name": str(st.session_state.file_name),
+    }
+
+
+def export_cards(snap, theme):
+    return [build_card(item, snap["df"], snap["token"], theme, snap["run"]) for item in snap["items"]]
+
+
+def export_html(snap):
+    from modules import dashboard
+
+    return dashboard.to_html(
+        snap["title"], export_cards(snap, snap["theme"]), theme=snap["theme"], description=snap["description"],
+        meta=snap["meta"], plotly_js="cdn" if snap["small"] else "inline",
+        data=snap["df"] if snap["include_data"] else None, data_name=snap["data_name"],
+    ).encode("utf-8")
+
+
+def export_excel(snap):
+    from modules import dashboard
+
+    return dashboard.to_excel(
+        snap["title"], export_cards(snap, "light"), description=snap["description"], meta=snap["meta"],
+        data=snap["df"] if snap["include_data"] else None,
+    )
+
+
+def dashboard_tab(df, token):
+    from modules.dashboard import safe_filename
+
+    items = dash_items()
+    if st.session_state.pop("dash_pruned", 0):
+        st.info("Some dashboard items were removed: their columns aren't in this data.", icon=":material/info:")
+    if st.session_state.get("dash_layout_error"):
+        st.error(st.session_state.pop("dash_layout_error"), icon=":material/error:")
+
+    left, right = st.columns([1, 2.6], gap="large")
+    with left:
+        st.text_input("Title", key="dash_title", placeholder=str(st.session_state.file_name))
+        st.text_area("Description", key="dash_description", height=80,
+                     placeholder="Optional: what the dashboard shows, for the people you share it with. "
+                     "Markdown works.")
+        st.markdown(f"**Contents** ({len(items)})")
+        for index, item in enumerate(items):
+            item_editor(index, item, len(items))
+        add_menu(df)
+        with st.popover("Layout", icon=":material/save:", width="stretch"):
+            st.caption("Save the dashboard's contents to reuse them, e.g. with next month's file. "
+                       "Items whose columns aren't in the data are left out.")
+            st.download_button("Save layout", layout_json(), file_name=f"{safe_filename(dashboard_title())}_layout.json",
+                               mime="application/json", icon=":material/download:", key="dash_save_layout",
+                               disabled=not items, width="stretch")
+            st.file_uploader("Load a layout", type="json", key="dash_layout_file", on_change=load_layout)
+        if items:
+            st.button("Remove everything", icon=":material/delete_sweep:", type="tertiary", on_click=clear_dashboard)
+
+    with right:
+        if not items:
+            dashboard_empty(df)
+            return
+        with st.container(border=True):
+            c1, c2 = st.columns([1, 1.4], vertical_alignment="bottom")
+            if "dash_theme" not in st.session_state:
+                st.session_state.dash_theme = current_theme().title()
+            c1.segmented_control("Theme", ["Light", "Dark"], key="dash_theme", required=True,
+                                 help="Colours of the downloaded dashboard. Printing keeps them.")
+            with c2.container(horizontal=True):
+                name = safe_filename(dashboard_title())
+                snap = export_snapshot(df, token)
+                st.download_button("Download HTML", lambda: export_html(snap), file_name=f"{name}.html",
+                                   mime="text/html", icon=":material/download:", type="primary", key="dash_dl_html",
+                                   help="One file with interactive charts: open it in any browser, email it, or "
+                                   "print it to PDF. No internet needed.")
+                st.download_button("Excel", lambda: export_excel(snap), file_name=f"{name}.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   icon=":material/table:", key="dash_dl_xlsx",
+                                   help="The tables (one sheet each), chart images and key figures.")
+            o1, o2 = st.columns(2)
+            o1.toggle("Include the data", key="dash_include_data",
+                      help="Adds the data as a CSV download inside the HTML file (up to 20 MB), "
+                      "and as a sheet in the Excel workbook.")
+            o2.toggle("Smaller file (charts need internet)", key="dash_small",
+                      help="Loads the chart library from the web instead of putting it in the file "
+                      "(about 4.5 MB smaller).")
+        st.caption("Preview: drawn with the current data. Charts and tables update when the data changes.")
+        show_dashboard_preview(df, token)
+
+
+def dashboard_empty(df):
+    with st.container(border=True):
+        st.markdown("#### :material/dashboard: Build a dashboard to share")
+        st.markdown(
+            "Collect the charts, statistics, outliers and model results that matter, then download "
+            "them as **one interactive HTML file** (open it in any browser, email it, or print it to "
+            "PDF) or as an **Excel workbook**.\n\n"
+            "- Start with a suggested dashboard, then edit it.\n"
+            "- Or click **Add to dashboard** under any chart, table or result in the other tabs.\n"
+            "- Save the layout to rebuild the same dashboard from next month's file in one click."
+        )
+        st.button("Start with a suggested dashboard", type="primary", icon=":material/auto_awesome:",
+                  on_click=use_suggested, args=(df,), key="dash_suggest")
+
+
+def show_dashboard_preview(df, token):
+    theme = current_theme()
+    run = st.session_state.get(MODEL_RUN)
+    cards = [(item, build_card(item, df, token, theme, run)) for item in dash_items()]
+    row = []
+    for item, card in cards:
+        if card.width == "full":
+            if row:
+                show_card_row(row)
+                row = []
+            show_card_row([(item, card)])
+        else:
+            row.append((item, card))
+            if len(row) == 2:
+                show_card_row(row)
+                row = []
+    if row:
+        show_card_row(row)
+
+
+def show_card_row(row):
+    columns = st.columns(2) if row[0][1].width != "full" else [st.container()]
+    for column, (item, card) in zip(columns, row):
+        with column.container(border=True):
+            if card.title:
+                st.markdown(f"**{card.title}**")
+            if card.skipped:
+                st.warning(f"{card.skipped} Left out of the download.", icon=":material/warning:")
+                continue
+            for j, block in enumerate(card.blocks):
+                show_block(block, f"dash_{item['id']}_{j}")
+
+
+def show_block(block, key):
+    if block.title:
+        st.markdown(f"**{block.title}**")
+    if block.kind == "kpis":
+        per_row = 5 if len(block.content) > 3 else len(block.content)
+        for start in range(0, len(block.content), per_row):
+            for column, (label, value, hint) in zip(st.columns(per_row), block.content[start:start + per_row]):
+                column.metric(label, value, help=hint or None, border=True)
+    elif block.kind == "table":
+        st.dataframe(block.content, hide_index=not block.index, height=min(38 + 35 * len(block.content), 400))
+    elif block.kind == "plotly":
+        st.plotly_chart(block.content, key=key)
+    elif block.kind == "image":
+        st.image(block.content)
+    elif block.kind == "text":
+        if block.content.strip():
+            st.markdown(block.content)
+        else:
+            st.caption("Empty text: write it in the list on the left.")
+    elif block.kind == "note":
+        st.caption(block.content)
+    elif block.kind == "alert":
+        level, text = block.content
+        {"ok": st.success, "warn": st.warning, "bad": st.error}[level](text)
+    if block.caption:
+        st.caption(block.caption)
+
+
 TABS = {
     ":material/table_view: Overview": overview_tab,
     ":material/functions: Statistics": statistics_tab,
     ":material/bar_chart: Visualize": visualize_tab,
     ":material/scatter_plot: Outliers": outliers_tab,
     ":material/model_training: Model": model_tab,
+    ":material/dashboard: Dashboard": dashboard_tab,
 }
 # keys of the widgets whose choices are kept (download buttons excluded:
 # buttons have no state)
 WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_")
+# dashboard settings: kept across tab switches and when new data is loaded
+DASH_SETTINGS = ("dash_title", "dash_description", "dash_theme", "dash_include_data", "dash_small")
 
 
 def keep_widget_state():
@@ -2126,7 +2723,7 @@ def keep_widget_state():
     # (This is why .streamlit/config.toml turns off the log message about
     # widgets that have both a default and a session-state value.)
     for key in list(st.session_state.keys()):
-        if isinstance(key, str) and key.startswith(WIDGET_PREFIXES):
+        if isinstance(key, str) and (key.startswith(WIDGET_PREFIXES) or key in DASH_SETTINGS):
             st.session_state[key] = st.session_state[key]
 
 

@@ -111,6 +111,9 @@ class vizualize:
     MAX_HEATMAP_SIZE = 100
     # text x-axis values allowed in line/area charts (each one becomes a tick)
     MAX_TEXT_AXIS_VALUES = 100
+    # correlation heatmap: at most this many columns, with values written in up to MAX_CORR_ANNOTATED
+    MAX_CORR_COLUMNS = 30
+    MAX_CORR_ANNOTATED = 15
 
     def __init__(self, theme="light"):
         self.theme = theme if theme in THEMES else "light"
@@ -342,9 +345,18 @@ class vizualize:
         corr = df.corr(numeric_only=True)
         if corr.shape[0] < 2:
             raise ValueError("Needs at least two numeric columns")
+        title = "Correlation Heatmap"
+        if corr.shape[0] > self.MAX_CORR_COLUMNS:
+            # too many to read (and slow to draw): the columns with the strongest relationships
+            strength = corr.abs().where(~np.eye(len(corr), dtype=bool)).max().fillna(0)
+            keep = strength.sort_values(ascending=False).index[: self.MAX_CORR_COLUMNS]
+            keep = [c for c in corr.index if c in set(keep)]
+            corr = corr.loc[keep, keep]
+            title += f" (the {self.MAX_CORR_COLUMNS} most correlated columns)"
         fig, ax = self._figure(10, 8)
-        sns.heatmap(corr, annot=True, fmt=".2f", cmap="YlGnBu", ax=ax)
-        ax.set_title("Correlation Heatmap")
+        annotate = corr.shape[0] <= self.MAX_CORR_ANNOTATED
+        sns.heatmap(corr, annot=annotate, fmt=".2f", cmap="YlGnBu", ax=ax, vmin=-1, vmax=1)
+        ax.set_title(title)
         fig.tight_layout()
         return fig
 

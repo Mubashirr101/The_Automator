@@ -22,6 +22,7 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 - 🎯 **Outlier Detection**: 14 methods: per column (z-score, modified z-score, IQR, Grubbs, generalized ESD) and across columns (robust Mahalanobis, Isolation Forest, LOF, One-Class SVM, kNN, DBSCAN, k-means, Gaussian mixture, PCA). Interactive chart, outlier table, and downloads of the outlier rows or the data without them.  
 - 🤖 **Model Creation**: Pick a column to predict; classification or regression is detected automatically. Five models (logistic/ridge regression, k-nearest neighbours, decision tree, random forest, gradient boosting) are trained and compared against a baseline on held-back test rows. The best one is kept, optionally tuned with cross-validation. See its scores, a confusion matrix / ROC curve or predicted-vs-actual chart, which columns matter most, and whether it overfits. ID, free-text and near-empty columns, and columns that would give the answer away, are left out by default. Predict one row from a form or a whole file (CSV, Excel, JSON or Parquet), and download the predictions or the trained model (joblib).  
 - 📡 **API Integration**: Load live data from web APIs, and serve your trained models as an API (see below).  
+- 🖥️ **Dashboard Export**: Collect charts, statistics, outliers and model results in the Dashboard tab and download them as one interactive HTML file or an Excel workbook (see below).  
 
 ---
 
@@ -68,6 +69,18 @@ url = "mysql://analyst:...@reports.example.com/shop"
 **Paste**: copy cells from Excel, Google Sheets or a web page and paste them; CSV text and Markdown tables work too.
 
 Like APIs, links and databases are fetched by the app's server from public addresses only. To reach a database or file on your own machine or network (e.g. `localhost`), start the app with `AUTOMATOR_ALLOW_PRIVATE_URLS=1`; this also allows **SQLite (a file on the server)** as a database type.
+
+---
+
+### **Dashboard Export**
+
+Open the **Dashboard** tab and click **Start with a suggested dashboard** (key figures, a trend over time when there is a date column, histograms, bar charts, a correlation heatmap, missing values and a column summary), or click **Add to dashboard** under any chart, statistics table, outlier result or model in the other tabs. Add key figures, a column summary, a data sample, or text and headings from the **Add** menu.
+
+- **Edit**: rename cards, make them full or half width, reorder or remove them, and add a title and a description (Markdown). The preview on the right shows the dashboard as it will look.
+- **Download HTML**: one file with interactive charts (zoom, hover, save as PNG) that opens in any browser without internet, in a light or dark theme. Email it, put it on a shared drive, or print it to PDF from the browser. **Include the data** adds the data as a CSV download inside the file; **Smaller file** loads the chart library from the web instead (about 4.5 MB smaller).
+- **Download Excel**: key figures on a summary sheet, then one sheet per card with its tables and chart images (interactive charts are only in the HTML file), and optionally the data.
+- **Always current**: cards are drawn from the current data, so the dashboard updates after cleaning, an API or database refresh, or switching between original and cleaned data.
+- **Reuse it**: **Layout → Save layout** saves the dashboard's contents as a small JSON file. Load it with next month's file to get the same dashboard in one click; cards whose columns aren't in the new data are left out.
 
 ---
 
@@ -134,6 +147,7 @@ backend/
 │   ├── apiclient.py        # loading data from web APIs (JSON / CSV, auth, pagination)
 │   ├── sources.py          # reading files: Excel sheets, JSON, Parquet, ZIP, SQLite, links, pasted tables
 │   ├── databases.py        # read-only database connections (PostgreSQL, MySQL, BigQuery, Snowflake)
+│   ├── dashboard.py        # dashboard export: stand-alone HTML file and Excel workbook
 │   ├── modeltrainer.py     # model creation: feature plan, training, comparison, prediction
 │   ├── scaling.py          # numeric features: fill gaps + standardise / normalise
 │   ├── lblenc.py           # text features: one-hot encoding; target label encoding
@@ -167,7 +181,7 @@ backend/
 ---
 
 ### **Future Scope**  
-I plan to scale The Automator to include features like real-time data analysis, and interactive dashboards. The ultimate goal is to make data analysis accessible to everyone, regardless of their technical expertise.
+I plan to keep extending The Automator. The ultimate goal is to make data analysis accessible to everyone, regardless of their technical expertise.
 
 ---
 
