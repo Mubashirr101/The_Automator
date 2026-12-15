@@ -1,349 +1,457 @@
 # Types of data viz
+#
+# Every chart method takes the DataFrame plus the names of the columns to plot
+# and returns a figure (a matplotlib Figure, or a plotly Figure for the
+# interactive charts) instead of calling plt.show(), so the caller decides how
+# to display it (e.g. st.pyplot / st.plotly_chart in Streamlit).
+#
+# Charts are drawn on their own Figure objects rather than pyplot's global
+# "current figure", so concurrent users of the app don't draw on each other's
+# charts. Large or high-cardinality data is trimmed (top categories, sampled
+# rows) so charts stay readable and fast.
+import warnings
+
+import matplotlib
+
+matplotlib.use("Agg")  # no GUI windows: figures are only rendered to images
+
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import seaborn as sns
 import missingno as msno
 import plotly.express as px
 import pandas as pd
 import numpy as np
-import folium
-from folium.plugins import HeatMap
 
 
 class vizualize:
+    # categories shown in bar/pie/count charts; the rest are grouped as "Other"
+    TOP_CATEGORIES = 20
+    PIE_CATEGORIES = 10
+    # rows sampled for plots that get slow or unreadable with many points
+    MAX_POINTS = 5000
+    PAIRPLOT_POINTS = 2000
+    # limit for the number of distinct values on each heatmap axis
+    MAX_HEATMAP_SIZE = 100
+
     def __init__(self):
         pass
 
+    # helpers #
+    @staticmethod
+    def _figure(width=8, height=6):
+        fig = Figure(figsize=(width, height))
+        return fig, fig.subplots()
+
+    @staticmethod
+    def _numeric(df, col):
+        values = df[col].dropna()
+        if values.empty:
+            raise ValueError(f"'{col}' has no values to plot")
+        return values
+
+    def _top_counts(self, series, top_n):
+        # value counts of the top_n categories, the rest summed up as "Other"
+        counts = series.value_counts()
+        if len(counts) > top_n:
+            other = counts.iloc[top_n:].sum()
+            counts = counts.iloc[:top_n]
+            counts.index = counts.index.astype(str)
+            counts["Other"] = other
+        return counts
+
+    def _sample(self, df, n):
+        return df.sample(n, random_state=0) if len(df) > n else df
+
+    @staticmethod
+    def _as_time_axis(series):
+        # Text columns that hold dates are converted so they plot in time order
+        if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
+            return series
+        with warnings.catch_warnings():
+            # pandas warns when it can't infer one date format for the column
+            warnings.simplefilter("ignore", UserWarning)
+            parsed = pd.to_datetime(series, errors="coerce")
+        return parsed if parsed.notna().mean() >= 0.9 else series
+
     # Overview #
-    def histo(self, col):
+    def histo(self, df, col):
         # histograms
-        plt.hist(col, bins=5, alpha=0.5, label=col.name)
-        plt.xlabel(col.name)
-        plt.ylabel("frequency")
-        plt.title(f"Histogram of {col.name}")
-        plt.legend()
-        plt.show()
+        fig, ax = self._figure()
+        ax.hist(self._numeric(df, col), bins="auto", alpha=0.7, edgecolor="black")
+        ax.set_xlabel(col)
+        ax.set_ylabel("frequency")
+        ax.set_title(f"Histogram of {col}")
+        return fig
 
-    def boxplt(self, col):
+    def boxplt(self, df, col):
         # box plot
-        plt.boxplot(col)
-        plt.xlabel(col.name)
-        plt.ylabel("values")
-        plt.title(f"Boxplot of {col.name}")
-        plt.show()
+        fig, ax = self._figure()
+        ax.boxplot(self._numeric(df, col))
+        ax.set_xticks([1], [col])
+        ax.set_ylabel("values")
+        ax.set_title(f"Boxplot of {col}")
+        return fig
 
-    def barchrt(self, col):
+    def barchrt(self, df, col):
         # bar charts
-        col.value_counts().plot(kind="bar")
-        plt.xlabel(col.name)
-        plt.ylabel("frequency")
-        plt.title(f"Bar chart of {col.name}")
-        plt.show()
+        fig, ax = self._figure(10, 6)
+        self._top_counts(df[col], self.TOP_CATEGORIES).plot(kind="bar", ax=ax)
+        ax.set_xlabel(col)
+        ax.set_ylabel("frequency")
+        ax.set_title(f"Bar chart of {col}")
+        fig.tight_layout()
+        return fig
 
-    def piechrt(self, col):
+    def piechrt(self, df, col):
         # Pie charts
-        col.value_counts().plot(kind="pie")
-        plt.xlabel(col.name)
-        plt.ylabel("frequency")
-        plt.title(f"Pie chart of {col.name}")
-        plt.show()
+        fig, ax = self._figure(8, 8)
+        self._top_counts(df[col], self.PIE_CATEGORIES).plot(
+            kind="pie", ax=ax, autopct="%1.1f%%"
+        )
+        ax.set_ylabel("")
+        ax.set_title(f"Pie chart of {col}")
+        return fig
 
-    # Data Distribution
-
-    def densityplots(self, col):
+    # Data Distribution #
+    def densityplots(self, df, col):
         # density plots
-        col.plot.density(color="green")
-        plt.xlabel(col.name)
-        plt.ylabel("density")
-        plt.title(f"Density plot of {col.name}")
-        plt.show()
+        values = self._numeric(df, col)
+        if values.nunique() < 2:
+            raise ValueError(f"'{col}' has a single value, so it has no density curve")
+        fig, ax = self._figure()
+        values.plot.density(ax=ax, color="green")
+        ax.set_xlabel(col)
+        ax.set_ylabel("density")
+        ax.set_title(f"Density plot of {col}")
+        return fig
 
-    def violinplots(self, col):
+    def violinplots(self, df, col):
         # violin plots
-        plt.violinplot(col)
-        plt.xlabel(col.name)
-        plt.ylabel("values")
-        plt.title(f"Violin plot of {col.name}")
-        plt.show()
+        fig, ax = self._figure()
+        ax.violinplot(self._numeric(df, col))
+        ax.set_xticks([1], [col])
+        ax.set_ylabel("values")
+        ax.set_title(f"Violin plot of {col}")
+        return fig
 
-    def ridgeplots(self, col):
+    def ridgeplots(self, df, col):
         # ridge plots
         # for categorical data features
-        pass
+        raise NotImplementedError("Ridge plots are not implemented yet")
 
-    # missing data vizualizations
+    # missing data vizualizations #
     def heatmaps_na(self, df):
-        # heatmaps for missing data
-        missing_corr = df.isna().corr()
-
-        sns.heatmap(missing_corr, annot=True, cmap="coolwarm", cbar=True)
-        plt.xlabel("columns")
-        plt.ylabel("rows")
-        plt.title("Correlation of missing data")
-        plt.show()
+        # heatmap of how missing values in different columns go together
+        # (only columns that have some, but not only, missing values)
+        missing = df.isna()
+        partly_missing = missing.columns[missing.any() & ~missing.all()]
+        if len(partly_missing) < 2:
+            raise ValueError("Needs at least two columns with missing values")
+        fig, ax = self._figure(10, 8)
+        sns.heatmap(
+            missing[partly_missing].corr(), annot=True, fmt=".2f", cmap="coolwarm", cbar=True, ax=ax
+        )
+        ax.set_title("Correlation of missing data between columns")
+        fig.tight_layout()
+        return fig
 
     def missingness_matrix(self, df):
         # missingness matrix
-        msno.matrix(df)
-        plt.title("Missingness Matrix")
-        plt.show()
+        fig, ax = self._figure(12, 6)
+        msno.matrix(df, ax=ax, sparkline=False, fontsize=9)
+        ax.set_title("Missingness Matrix")
+        fig.tight_layout()
+        return fig
 
     def barplots_na(self, df):
         # barplots for na counts
-        missing_counts = df.isna().sum()
-        missing_counts.plot(kind="bar", color="skyblue", edgecolor="black")
-        plt.title("Missing Values per column")
-        plt.xlabel("columns")
-        plt.ylabel("missing values count")
-        plt.xticks(rotation=0)
-        plt.show()
+        fig, ax = self._figure(10, 6)
+        df.isna().sum().plot(kind="bar", color="skyblue", edgecolor="black", ax=ax)
+        ax.set_title("Missing Values per column")
+        ax.set_xlabel("columns")
+        ax.set_ylabel("missing values count")
+        fig.tight_layout()
+        return fig
 
-    # vizualization for relationships
-    def scatterplt(self, col1, col2):
+    # vizualization for relationships #
+    def scatterplt(self, df, col1, col2):
         # scatter plots
-        plt.scatter(col1, col2)
-        plt.xlabel(col1.name)
-        plt.ylabel(col2.name)
-        plt.title(f"Scatter plot of {col1.name} vs {col2.name}")
-        plt.show()
+        data = self._sample(df[[col1, col2]].dropna(), self.MAX_POINTS)
+        fig, ax = self._figure()
+        ax.scatter(data[col1], data[col2], alpha=0.6)
+        ax.set_xlabel(col1)
+        ax.set_ylabel(col2)
+        ax.set_title(f"Scatter plot of {col1} vs {col2}")
+        return fig
 
-    def bubblechrts(self, col1, col2, col3):
-        # bubble charts
-        fig = px.scatter(x=col1, y=col2, size=col3)
-        fig.show()
+    def bubblechrts(self, df, col1, col2, col3):
+        # bubble charts (interactive, plotly); bubble size can't be negative
+        data = self._sample(df[[col1, col2, col3]].dropna(), self.MAX_POINTS)
+        if (data[col3] < 0).any():
+            raise ValueError(f"Bubble size column '{col3}' has negative values")
+        return px.scatter(
+            data, x=col1, y=col2, size=col3, title=f"{col1} vs {col2}, sized by {col3}"
+        )
 
-    def pairplots(self, df):
-        # pair plots
-        sns.pairplot(df)
-        plt.show()
-        # will add more support for the user to choose the plotting variables
+    def pairplots(self, df, cols):
+        # pair plots of the chosen numeric columns (sampled)
+        if len(cols) < 2:
+            raise ValueError("Choose at least two columns for a pair plot")
+        data = self._sample(df[list(cols)].dropna(), self.PAIRPLOT_POINTS)
+        grid = sns.pairplot(data)
+        grid.figure.suptitle("Pair plot", y=1.02)
+        return grid.figure
 
-    # categorical data relationship vizualization
-    def barplts_cat(self, col1, col2):
-        # Bar Plot: Compare categories of one variable with another
-        sns.barplot(x=col1, y=col2, ci=None, palette="viridis")
-        plt.xlabel(col1.name)
-        plt.ylabel(col2.name)
-        plt.title(f"Bar plot of {col1.name} vs {col2.name}")
-        plt.show()
+    # categorical data relationship vizualization #
+    def barplts_cat(self, df, col1, col2):
+        # Bar Plot: mean of a numeric column per category (top categories only)
+        top = df[col1].value_counts().index[: self.TOP_CATEGORIES]
+        data = df[df[col1].isin(top)]
+        fig, ax = self._figure(10, 6)
+        sns.barplot(
+            data=data, x=col1, y=col2, order=top, errorbar=None, hue=col1,
+            palette="viridis", legend=False, ax=ax,
+        )
+        ax.set_xlabel(col1)
+        ax.set_ylabel(f"mean {col2}")
+        ax.set_title(f"Bar plot of {col2} by {col1}")
+        ax.tick_params(axis="x", labelrotation=45)
+        fig.tight_layout()
+        return fig
 
-    def cnt_plts(self, col):
+    def cnt_plts(self, df, col):
         # Count Plot: Frequency distribution of categorical variables
-        sns.countplot(x=col)
-        plt.xlabel(col.name)
-        plt.ylabel("count")
-        plt.title(f"Count plot of {col.name}")
-        plt.show()
+        fig, ax = self._figure(10, 6)
+        order = df[col].value_counts().index[: self.TOP_CATEGORIES]
+        sns.countplot(data=df, x=col, order=order, ax=ax)
+        ax.set_xlabel(col)
+        ax.set_ylabel("count")
+        ax.set_title(f"Count plot of {col}")
+        ax.tick_params(axis="x", labelrotation=45)
+        fig.tight_layout()
+        return fig
 
     def stacked_brplts(self, df, col1, col2):
-        # stacked bar charts
-        # Stacked Bar Chart: Show proportions of categories within a larger category
-        stacked_data = df.groupby([col1.name, col2.name]).size().unstack(fill_value=0)
-        stacked_data.plot(kind="bar", stacked=True, figsize=(10, 7), colormap="tab20")
-        plt.title("Sales Split by Product Category and Region", fontsize=16)
-        plt.xlabel(col1.name, fontsize=12)
-        plt.ylabel(col2.name, fontsize=12)
-        plt.legend(title="Product Category")
-        plt.tight_layout()
-        plt.show()
+        # Stacked Bar Chart: how the categories of col2 split up each category of col1
+        top1 = df[col1].value_counts().index[: self.TOP_CATEGORIES]
+        top2 = df[col2].value_counts().index[: self.TOP_CATEGORIES]
+        data = df[df[col1].isin(top1) & df[col2].isin(top2)]
+        stacked_data = data.groupby([col1, col2]).size().unstack(fill_value=0)
+        fig, ax = self._figure(10, 7)
+        stacked_data.plot(kind="bar", stacked=True, colormap="tab20", ax=ax)
+        ax.set_title(f"{col1} split by {col2}", fontsize=16)
+        ax.set_xlabel(col1, fontsize=12)
+        ax.set_ylabel("count", fontsize=12)
+        ax.legend(title=col2)
+        fig.tight_layout()
+        return fig
 
-    # multivariate distribution vizualization
+    # multivariate distribution vizualization #
     def heatmaps_mul(self, df):
-        # heatmaps
-        # plt.figure(figsize=(8, 6))
-        # correlation_matrix = df[['Sales', 'Profit', 'Cost']].corr()
-        # sns.heatmap(correlation_matrix, annot=True, cmap='coolwarm', fmt='.2f')
-        # plt.title('Correlation Heatmap of Numerical Variables', fontsize=16)
-        # plt.show()
-        sns.heatmap(df.corr(numeric_only=True), annot=True, cmap="YlGnBu")
-        plt.title("Correlation Heatmap")
-        plt.show()
+        # correlation heatmap of the numeric columns
+        corr = df.corr(numeric_only=True)
+        if corr.shape[0] < 2:
+            raise ValueError("Needs at least two numeric columns")
+        fig, ax = self._figure(10, 8)
+        sns.heatmap(corr, annot=True, fmt=".2f", cmap="YlGnBu", ax=ax)
+        ax.set_title("Correlation Heatmap")
+        fig.tight_layout()
+        return fig
 
-    def facetgrids(self, df, col1, col2, col3):
-        # facet grids
-        # sns.set(style="whitegrid")
-        # g = sns.FacetGrid(df, col="col1", hue="col2", height=4, aspect=1)
-        # g.map(sns.histplot, "col3", kde=True, alpha=0.7).add_legend()
-        # g.fig.subplots_adjust(top=0.9)
-        # g.fig.suptitle('Distribution of col3 by col1 Across col2', fontsize=16)
-        # plt.show()
+    def facetgrids(self, df, facet_col, x_col, y_col):
+        # facet grids: one scatter plot of x vs y per category of facet_col
+        top = df[facet_col].value_counts().index[:6]
+        data = self._sample(df[df[facet_col].isin(top)], self.MAX_POINTS)
+        grids = sns.FacetGrid(data, col=facet_col, col_order=top, col_wrap=3, height=3.5)
+        grids.map(plt.scatter, x_col, y_col, edgecolor="w", alpha=0.7)
+        grids.figure.suptitle(f"{x_col} vs {y_col} by {facet_col}", y=1.02)
+        return grids.figure
 
-        grids = sns.FacetGrid(df, row=col1.name, col=col2.name)
-        grids.map(plt.scatter, col1.name, col2.name, edgecolor="w")
-        grids.add_legend()
-        plt.show()
-
-    def plots_3d(self, col1, col2, col3):
-        # 3d plots
-        fig = plt.figure(figsize=(10, 7))
-        ax = fig.add_subplot(111, projection="3d")
-        ax.scatter(col1, col2, col3, c="blue", marker="o", s=100)
-        ax.set_title(
-            f"3d Plot : {col1.name} vs. {col2.name} vs {col3.name}", fontsize=16
+    def plots_3d(self, df, col1, col2, col3):
+        # 3d scatter (interactive, plotly)
+        data = self._sample(df[[col1, col2, col3]].dropna(), self.MAX_POINTS)
+        return px.scatter_3d(
+            data, x=col1, y=col2, z=col3, title=f"3d Plot : {col1} vs. {col2} vs {col3}"
         )
-        ax.set_xlabel(col1.name, fontsize=12)
-        ax.set_ylabel(col2.name, fontsize=12)
-        ax.set_zlabel(col3.name, fontsize=12)
-        plt.show()
 
-    # time series vizualization
-    def line_chrts(self, col1, col2):
+    # time series vizualization #
+    def _time_series(self, df, col1, col2):
+        # sorted by time; when several rows share a time value, their mean is
+        # plotted (returns the data and the y-axis label)
+        data = df[[col1, col2]].dropna().copy()
+        data[col1] = self._as_time_axis(data[col1])
+        if data[col1].duplicated().any():
+            data = data.groupby(col1, as_index=False)[col2].mean()
+            return data, f"mean {col2}"
+        return data.sort_values(col1), col2
+
+    def line_chrts(self, df, col1, col2):
         # line charts
-        plt.figure(figsize=(10, 6))
-        plt.plot(col1, col2, marker="o", linestyle="-", color="blue")
-        plt.title(f"f{col2.name} vs {col1.name}", fontsize=16)
-        plt.xlabel(col1.name, fontsize=12)
-        plt.ylabel(col2.name, fontsize=12)
-        plt.grid()
-        plt.show()
+        data, y_label = self._time_series(df, col1, col2)
+        fig, ax = self._figure(10, 6)
+        ax.plot(data[col1], data[col2], marker="o", markersize=3, linestyle="-", color="blue")
+        ax.set_title(f"{y_label} vs {col1}", fontsize=16)
+        ax.set_xlabel(col1, fontsize=12)
+        ax.set_ylabel(y_label, fontsize=12)
+        ax.grid()
+        if pd.api.types.is_datetime64_any_dtype(data[col1]):
+            fig.autofmt_xdate()
+        return fig
 
-    def area_chrts(self, col1, col2):
+    def area_chrts(self, df, col1, col2):
         # area charts
-        plt.figure(figsize=(10, 6))
-        plt.fill_between(col1, col2, color="skyblue", alpha=0.4)
-        plt.plot(col1, col2, marker="o", color="blue")
-        plt.title(f"{col2.name} vs {col1.name}", fontsize=16)
-        plt.xlabel(col1.name, fontsize=12)
-        plt.ylabel(col2.name, fontsize=12)
-        plt.grid()
-        plt.show()
+        data, y_label = self._time_series(df, col1, col2)
+        fig, ax = self._figure(10, 6)
+        ax.fill_between(data[col1], data[col2], color="skyblue", alpha=0.4)
+        ax.plot(data[col1], data[col2], color="blue")
+        ax.set_title(f"{y_label} vs {col1}", fontsize=16)
+        ax.set_xlabel(col1, fontsize=12)
+        ax.set_ylabel(y_label, fontsize=12)
+        ax.grid()
+        if pd.api.types.is_datetime64_any_dtype(data[col1]):
+            fig.autofmt_xdate()
+        return fig
 
     def heatmps_ts(self, df, col1, col2, col3):
-        # heatmaps
-        cols_pivot = pd.pivot(
-            data=df, index=col1.name, columns=col2.name, values=col3.name
-        )
-        plt.figure(figsize=(12, 8))
-        sns.heatmap(cols_pivot, cmap="YlGnBu", annot=False)
-        plt.xlabel(col2.name, fontsize=12)
-        plt.ylabel(col1.name, fontsize=12)
-        plt.title(f"{col3.name} HeatMap ({col1.name} vs {col2.name})", fontsize=16)
-        plt.show()
+        # heatmap of the mean of col3 for each (col1, col2) combination,
+        # e.g. year x month
+        # checked before pivoting: a pivot of two high-cardinality columns
+        # (e.g. ids x names) would need rows x rows cells of memory
+        n_rows, n_cols = df[col1].nunique(), df[col2].nunique()
+        if max(n_rows, n_cols) > self.MAX_HEATMAP_SIZE:
+            raise ValueError(
+                f"Too many distinct values for a heatmap (limit {self.MAX_HEATMAP_SIZE} "
+                f"per axis): '{col1}' has {n_rows}, '{col2}' has {n_cols}"
+            )
+        cols_pivot = df.pivot_table(index=col1, columns=col2, values=col3, aggfunc="mean")
+        fig, ax = self._figure(12, 8)
+        sns.heatmap(cols_pivot, cmap="YlGnBu", annot=False, ax=ax)
+        ax.set_xlabel(col2, fontsize=12)
+        ax.set_ylabel(col1, fontsize=12)
+        ax.set_title(f"Mean {col3} HeatMap ({col1} vs {col2})", fontsize=16)
+        fig.tight_layout()
+        return fig
 
-    def lag_plots(self, col1):
+    def lag_plots(self, df, col1):
         # lag plots
-        plt.figure(figsize=(6, 6))
-        pd.plotting.lag_plot(col1, lag=1)
-        plt.title(f"Lag Plot: {col1.name}", fontsize=16)
-        plt.xlabel(f"{col1.name} (t)", fontsize=12)
-        plt.ylabel(f"{col1.name} (t+1)", fontsize=12)
-        plt.grid()
-        plt.show()
+        fig, ax = self._figure(6, 6)
+        pd.plotting.lag_plot(self._numeric(df, col1), lag=1, ax=ax)
+        ax.set_title(f"Lag Plot: {col1}", fontsize=16)
+        ax.set_xlabel(f"{col1} (t)", fontsize=12)
+        ax.set_ylabel(f"{col1} (t+1)", fontsize=12)
+        ax.grid()
+        return fig
 
-    # outlier vizualization
-
-    def outlier_boxplots(self, col1):
+    # outlier vizualization #
+    def outlier_boxplots(self, df, col1):
         # boxplots
-        plt.figure(figsize=(8, 6))
-        sns.boxplot(x=col1, color="skyblue")
-        plt.title(f"Boxplot of {col1.name}", fontsize=16)
-        plt.xlabel(col1.name, fontsize=12)
-        plt.show()
+        fig, ax = self._figure()
+        sns.boxplot(x=self._numeric(df, col1), color="skyblue", ax=ax)
+        ax.set_title(f"Boxplot of {col1}", fontsize=16)
+        ax.set_xlabel(col1, fontsize=12)
+        return fig
 
     def outlier_scatterplots(self, df, col1):
-        # scatter plots
-        plt.figure(figsize=(8, 6))
-        plt.scatter(df.index, col1, color="blue", alpha=0.7)
-        plt.axhline(
-            col1.mean() + 2 * col1.std(),
-            color="red",
-            linestyle="--",
-            label="Upper Threshold",
-        )
-        plt.axhline(
-            col1.mean() - 2 * col1.std(),
-            color="red",
-            linestyle="--",
-            label="Lower Threshold",
-        )
-        plt.title("Scatter Plot with Threshold", fontsize=16)
-        plt.xlabel("Index", fontsize=12)
-        plt.ylabel(col1.name, fontsize=12)
-        plt.legend()
-        plt.show()
+        # scatter plot with mean +/- 2 standard deviation thresholds
+        values = self._numeric(df, col1)
+        fig, ax = self._figure()
+        ax.scatter(values.index, values, color="blue", alpha=0.7, s=10)
+        ax.axhline(values.mean() + 2 * values.std(), color="red", linestyle="--", label="Upper Threshold")
+        ax.axhline(values.mean() - 2 * values.std(), color="red", linestyle="--", label="Lower Threshold")
+        ax.set_title("Scatter Plot with Threshold", fontsize=16)
+        ax.set_xlabel("Index", fontsize=12)
+        ax.set_ylabel(col1, fontsize=12)
+        ax.legend()
+        return fig
 
-    def outlier_zscore_viz(self, col1):
-        std = col1.std()
+    def outlier_zscore_viz(self, df, col1):
+        col = df[col1]
+        std = col.std()
         if pd.isna(std) or std == 0:
-            raise ValueError(f"Can't compute z-scores: {col1.name} has no variation")
-        z_scores = ((col1 - col1.mean()) / std).dropna()
-        plt.figure(figsize=(8, 6))
-        plt.hist(z_scores, bins=10, color="lightblue", edgecolor="black")
-        plt.axvline(2, color="red", linestyle="--", label="Outlier Threshold")
-        plt.axvline(-2, color="red", linestyle="--")
-        plt.title("Z-Score Histogram", fontsize=16)
-        plt.xlabel("Z-Score", fontsize=12)
-        plt.ylabel("Frequency", fontsize=12)
-        plt.legend()
-        plt.show()
+            raise ValueError(f"Can't compute z-scores: {col1} has no variation")
+        z_scores = ((col - col.mean()) / std).dropna()
+        fig, ax = self._figure()
+        ax.hist(z_scores, bins=30, color="lightblue", edgecolor="black")
+        ax.axvline(2, color="red", linestyle="--", label="Outlier Threshold")
+        ax.axvline(-2, color="red", linestyle="--")
+        ax.set_title(f"Z-Score Histogram of {col1}", fontsize=16)
+        ax.set_xlabel("Z-Score", fontsize=12)
+        ax.set_ylabel("Frequency", fontsize=12)
+        ax.legend()
+        return fig
 
     def outlier_iqrplots(self, df, col1):
-        # z-score / IQR vizualization
-        Q1 = col1.quantile(0.25)
-        Q3 = col1.quantile(0.75)
+        # IQR vizualization
+        values = self._numeric(df, col1)
+        Q1 = values.quantile(0.25)
+        Q3 = values.quantile(0.75)
         IQR = Q3 - Q1
         lower_bound = Q1 - 1.5 * IQR
         upper_bound = Q3 + 1.5 * IQR
-        plt.figure(figsize=(8, 6))
-        plt.scatter(df.index, col1, color="blue", alpha=0.7)
-        plt.axhline(upper_bound, color="orange", linestyle="--", label="Upper Bound")
-        plt.axhline(lower_bound, color="green", linestyle="--", label="Lower Bound")
-        plt.title("IQR Method for Outlier Detection", fontsize=16)
-        plt.xlabel("Index", fontsize=12)
-        plt.ylabel(col1.name, fontsize=12)
-        plt.legend()
-        plt.show()
+        fig, ax = self._figure()
+        ax.scatter(values.index, values, color="blue", alpha=0.7, s=10)
+        ax.axhline(upper_bound, color="orange", linestyle="--", label="Upper Bound")
+        ax.axhline(lower_bound, color="green", linestyle="--", label="Lower Bound")
+        ax.set_title("IQR Method for Outlier Detection", fontsize=16)
+        ax.set_xlabel("Index", fontsize=12)
+        ax.set_ylabel(col1, fontsize=12)
+        ax.legend()
+        return fig
 
-    # geographic data vizualization
+    # geographic data vizualization #
     def choropleth_mps(
         self, df, map_geometrics, data_label, geometrics_label, plottedfeature
     ):
-        # choropleth maps
+        # choropleth maps (needs a GeoDataFrame of map shapes: geopandas, which
+        # is not installed yet, so this isn't offered in the app)
         geo_df = map_geometrics.merge(
             df, left_on=geometrics_label, right_on=data_label, how="left"
         )
-        fig, ax = plt.subplots(1, 1, figsize=(10, 6))
+        fig, ax = self._figure(10, 6)
         geo_df.plot(column=plottedfeature, cmap="OrRd", legend=True, ax=ax)
-        plt.title(f"Choropleth Map: {plottedfeature} by {data_label}", fontsize=16)
-        plt.show()
+        ax.set_title(f"Choropleth Map: {plottedfeature} by {data_label}", fontsize=16)
+        return fig
 
-    def bubble_mps():
+    # Not implemented yet #
+    def bubble_mps(self, *args):
         # bubble maps
-        pass
+        raise NotImplementedError
 
-    def heatmaps_mps():
+    def heatmaps_mps(self, *args):
         # heatmaps on maps
-        pass
+        raise NotImplementedError
 
     # advanced data viz
-    def prll_coord_plts():
+    def prll_coord_plts(self, *args):
         # parallel coordinate plots
-        pass
+        raise NotImplementedError
 
-    def rad_chrts():
+    def rad_chrts(self, *args):
         # radial charts (spider/radar charts)
-        pass
+        raise NotImplementedError
 
-    def word_cnts():
+    def word_cnts(self, *args):
         # word counts
-        pass
+        raise NotImplementedError
 
-    def sankey_diagrams():
+    def sankey_diagrams(self, *args):
         # sankey diagrams
-        pass
+        raise NotImplementedError
 
     # Machine Learning data viz
-    def feat_imp_plts():
+    def feat_imp_plts(self, *args):
         # feature imp plots
-        pass
+        raise NotImplementedError
 
-    def resid_plts():
+    def resid_plts(self, *args):
         # residual plots
-        pass
+        raise NotImplementedError
 
-    def roc_curves():
+    def roc_curves(self, *args):
         # ROC curve
-        pass
+        raise NotImplementedError
 
-    def conf_mat():
+    def conf_mat(self, *args):
         # Conf Matrix
-        pass
+        raise NotImplementedError

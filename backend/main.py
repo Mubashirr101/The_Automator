@@ -1,9 +1,11 @@
 # streamlit ui homepage
 import io
 
+import matplotlib.pyplot as plt
 import streamlit as st
 import pandas as pd
 from modules.EDA import clean, descriptive_stats
+from modules.DataViz import vizualize
 
 
 @st.cache_data(show_spinner="Reading CSV...")
@@ -87,6 +89,85 @@ STAT_TYPES = {
 # types whose results only cover numeric columns
 NUMERIC_ONLY_TYPES = {"Variability", "Data Distribution", "Shape & Spread"}
 
+# Charts in the Data Vizualization tab: category -> chart -> (vizualize method,
+# column inputs). Each input is (label, kind), where kind is "numeric",
+# "categorical", "any" or "numeric_multi" (several numeric columns).
+# The method is called as method(df, *chosen_columns).
+VIZ_CHARTS = {
+    "Overview": {
+        "Histogram": ("histo", [("Column", "numeric")]),
+        "Box Plot": ("boxplt", [("Column", "numeric")]),
+        "Bar Chart": ("barchrt", [("Column", "categorical")]),
+        "Pie Chart": ("piechrt", [("Column", "categorical")]),
+    },
+    "Distribution": {
+        "Density Plot": ("densityplots", [("Column", "numeric")]),
+        "Violin Plot": ("violinplots", [("Column", "numeric")]),
+    },
+    "Missing Data": {
+        "Missing Values per Column": ("barplots_na", []),
+        "Missingness Matrix": ("missingness_matrix", []),
+        "Missing Data Correlation": ("heatmaps_na", []),
+    },
+    "Relationships": {
+        "Scatter Plot": ("scatterplt", [("X", "numeric"), ("Y", "numeric")]),
+        "Bubble Chart": (
+            "bubblechrts",
+            [("X", "numeric"), ("Y", "numeric"), ("Bubble size", "numeric")],
+        ),
+        "Pair Plot": ("pairplots", [("Columns", "numeric_multi")]),
+    },
+    "Categorical": {
+        "Count Plot": ("cnt_plts", [("Column", "categorical")]),
+        "Mean by Category": (
+            "barplts_cat",
+            [("Category", "categorical"), ("Value", "numeric")],
+        ),
+        "Stacked Bar Chart": (
+            "stacked_brplts",
+            [("Category", "categorical"), ("Split by", "categorical")],
+        ),
+    },
+    "Multivariate": {
+        "Correlation Heatmap": ("heatmaps_mul", []),
+        "Facet Grid": (
+            "facetgrids",
+            [("Facet by", "categorical"), ("X", "numeric"), ("Y", "numeric")],
+        ),
+        "3D Scatter": ("plots_3d", [("X", "numeric"), ("Y", "numeric"), ("Z", "numeric")]),
+    },
+    "Time Series": {
+        "Line Chart": ("line_chrts", [("Time / X", "any"), ("Value", "numeric")]),
+        "Area Chart": ("area_chrts", [("Time / X", "any"), ("Value", "numeric")]),
+        "Heatmap": (
+            "heatmps_ts",
+            [("Rows", "any"), ("Columns", "any"), ("Value", "numeric")],
+        ),
+        "Lag Plot": ("lag_plots", [("Column", "numeric")]),
+    },
+    "Outliers": {
+        "Box Plot": ("outlier_boxplots", [("Column", "numeric")]),
+        "Scatter with ±2σ Thresholds": ("outlier_scatterplots", [("Column", "numeric")]),
+        "Z-Score Histogram": ("outlier_zscore_viz", [("Column", "numeric")]),
+        "IQR Bounds": ("outlier_iqrplots", [("Column", "numeric")]),
+    },
+}
+# numeric columns with at most this many distinct values also count as categorical
+MAX_CATEGORICAL_NUMERIC_VALUES = 20
+
+
+def column_options(df, kind):
+    if kind in ("numeric", "numeric_multi"):
+        return df.select_dtypes(include="number").columns.tolist()
+    if kind == "categorical":
+        return [
+            col
+            for col in df.columns
+            if not pd.api.types.is_numeric_dtype(df[col])
+            or df[col].nunique() <= MAX_CATEGORICAL_NUMERIC_VALUES
+        ]
+    return df.columns.tolist()
+
 
 class AutomatorApp:
     def __init__(self):
@@ -130,6 +211,9 @@ class AutomatorApp:
 
         with tab1:
             self.data_description(self.cleaned_df, self.uncleaned_df)
+
+        with tab2:
+            self.data_visualization(self.cleaned_df, self.uncleaned_df)
 
     def data_description(self, cleaned_df, unclean_df):
 
@@ -253,6 +337,89 @@ class AutomatorApp:
             for (col_a, col_b), table in crosstabs.items():
                 st.caption(f"Crosstab: {col_a} × {col_b}")
                 st.dataframe(table)
+
+
+    def data_visualization(self, cleaned_df, unclean_df):
+        st.subheader("Data Vizualization")
+
+        with st.container(key="viz_selection_panel", border=True):
+            col1, col2 = st.columns(2)
+            category = col1.selectbox("Category", list(VIZ_CHARTS), key="viz_category")
+            chart = col1.selectbox("Chart", list(VIZ_CHARTS[category]), key="viz_chart")
+            func_name, inputs = VIZ_CHARTS[category][chart]
+
+            dataset_choice = col2.segmented_control(
+                "Dataset", options=("Cleaned", "Uncleaned"), default="Uncleaned", key="viz_dataset"
+            )
+            source = {"Cleaned": cleaned_df, "Uncleaned": unclean_df}.get(dataset_choice)
+
+            chosen = []
+            if source is not None:
+                for i, (label, kind) in enumerate(inputs):
+                    options = column_options(source, kind)
+                    key = f"viz_{func_name}_{label}"
+                    if kind == "numeric_multi":
+                        chosen.append(
+                            col2.multiselect(label, options, default=options[:4], key=key)
+                        )
+                    else:
+                        # different default column for each input (X, Y, Z...)
+                        index = i if i < len(options) else 0
+                        chosen.append(
+                            col2.selectbox(label, options, index=index if options else None, key=key)
+                        )
+            plot = st.button("Plot", key="viz_plot")
+
+        if dataset_choice == "Cleaned" and cleaned_df is None:
+            st.info("Press 'Clean' above to generate the cleaned dataset.")
+            return
+        if source is None:
+            st.info("Choose a dataset to plot.")
+            return
+        if any(c is None for c in chosen):
+            st.info(f"This dataset has no suitable columns for a {chart}.")
+            return
+
+        # The chart is kept in session_state so it stays on screen across reruns,
+        # and is shown only while the selection it was made for is unchanged.
+        selection = (
+            st.session_state.get("file_id"),
+            dataset_choice,
+            func_name,
+            tuple(tuple(c) if isinstance(c, list) else c for c in chosen),
+        )
+        if plot:
+            st.session_state.viz_result = self.make_chart(source, func_name, chosen, selection)
+
+        result = st.session_state.get("viz_result")
+        if result is None or result["selection"] != selection:
+            return
+        if result["error"]:
+            st.error(f"Couldn't draw this chart: {result['error']}")
+        elif result["kind"] == "plotly":
+            st.plotly_chart(result["chart"])
+        else:
+            st.image(result["chart"])
+
+    @staticmethod
+    def make_chart(df, func_name, chosen, selection):
+        result = {"selection": selection, "kind": None, "chart": None, "error": None}
+        try:
+            with st.spinner("Drawing chart..."):
+                fig = getattr(vizualize(), func_name)(df, *chosen)
+        except Exception as e:  # show the problem instead of crashing the app
+            result["error"] = str(e) or type(e).__name__
+            return result
+
+        if hasattr(fig, "savefig"):
+            # matplotlib: render once to PNG and free the figure
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+            plt.close(fig)
+            result.update(kind="image", chart=buf.getvalue())
+        else:
+            result.update(kind="plotly", chart=fig)
+        return result
 
 
 if __name__ == "__main__":
