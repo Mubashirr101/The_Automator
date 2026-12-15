@@ -100,6 +100,19 @@ _RENDER_LOCK = threading.RLock()
 sns.set_theme(style="whitegrid", palette=THEMES["light"]["palette"])
 
 
+def _short(value, limit=24):
+    """A cell value for a chart label."""
+    if isinstance(value, float) and value.is_integer():
+        text = str(int(value))
+    elif isinstance(value, float):
+        text = f"{value:.4g}"
+    elif isinstance(value, pd.Timestamp):
+        text = value.strftime("%Y-%m-%d") if value == value.normalize() else str(value)
+    else:
+        text = str(value)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 class vizualize:
     # categories shown in bar/pie/count charts; the rest are grouped as "Other"
     TOP_CATEGORIES = 20
@@ -619,6 +632,33 @@ class vizualize:
         )
         fig.update_layout(yaxis_title=None, xaxis_title="Drop in score when the column is shuffled",
                           height=max(300, 28 * len(data) + 120))
+        return fig
+
+    def prediction_effects(self, table, as_percent=False, top=12):
+        """Horizontal bars of how much each column moved one prediction
+        (modeltrainer.explain): up in the primary colour, down in the accent."""
+        data = table.head(top).iloc[::-1]
+        labels = [f"{col} = {_short(value)}" for col, value in zip(data["Column"], data["Value"])]
+        effects = data["Effect"].to_numpy(dtype=float)
+        shown = [f"{v:+.1%}" if as_percent else f"{v:+,.3g}" for v in effects]
+        fig = px.bar(
+            x=effects, y=labels, orientation="h", text=shown,
+            color=np.where(effects >= 0, "Raises it", "Lowers it"),
+            color_discrete_map={"Raises it": self.c["primary"], "Lowers it": self.c["accent"]},
+            labels={"x": "Change in the prediction", "y": "", "color": ""},
+        )
+        fig.update_traces(textposition="outside", cliponaxis=False, textfont_size=12)
+        fig.update_layout(height=max(280, 30 * len(data) + 140), margin={"t": 30, "r": 40, "b": 90},
+                          legend={"orientation": "h", "xref": "container", "yref": "container", "x": 0.02, "y": 0.01,
+                                  "yanchor": "bottom"},
+                          uniformtext_mode=False)
+        # room for the labels outside the bars on both sides
+        low, high = min(effects.min(), 0.0), max(effects.max(), 0.0)
+        pad = (high - low or 1.0) * 0.22
+        fig.update_xaxes(range=[low - (pad if low < 0 else pad / 10), high + (pad if high > 0 else pad / 10)])
+        if as_percent:
+            fig.update_xaxes(tickformat="+.0%")
+        fig.update_yaxes(type="category")
         return fig
 
     def class_probabilities(self, probabilities):

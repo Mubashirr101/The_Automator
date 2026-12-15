@@ -795,6 +795,79 @@ def predict(result, new_df):
     return out
 
 
+EXPLAIN_BACKGROUND = 100  # rows the explanation compares against
+EXPLAIN_MAX_ROWS = 8_000  # rows scored per explanation (permutations x (columns + 1))
+
+
+def explain(result, row, background=None, permutations=None):
+    """How much each feature column pushed one prediction up or down.
+
+    Shapley values, estimated by sampling: in random column orders, the
+    row's values replace a typical row's values one column at a time, and
+    each column is credited with the change in the prediction when it's
+    swapped in. Typical rows come from the test rows (or `background`).
+
+    Returns (table, base, value, unit): table has Column, Value and Effect
+    (the change it caused), largest first; base is the average prediction
+    for the typical rows and value the row's prediction, so base + the sum
+    of the effects = value. For classification the prediction is the
+    probability (0-1) of the row's predicted class.
+    """
+    columns = list(result.plan.index)
+    x = prepare_features(row.iloc[[0]], result.plan)
+    if background is None:
+        background = result.test_frame
+    bg = prepare_features(background, result.plan)
+    bg = bg.iloc[_sample(len(bg), EXPLAIN_BACKGROUND)].reset_index(drop=True)
+    m = len(columns)
+    if permutations is None:
+        permutations = int(max(20, min(200, EXPLAIN_MAX_ROWS // (m + 1))))
+    rng = np.random.default_rng(0)
+    orders = np.array([rng.permutation(m) for _ in range(permutations)])  # (P, m)
+    rank = np.argsort(orders, axis=1)  # rank[p, j]: step at which column j is swapped in
+    starts = rng.integers(0, len(bg), permutations)
+
+    # hybrid rows: for permutation p and step k, columns ranked below k have the row's values
+    p_idx = np.repeat(np.arange(permutations), m + 1)
+    k_idx = np.tile(np.arange(m + 1), permutations)
+    hybrid = bg.iloc[starts[p_idx]].reset_index(drop=True)
+    for j, col in enumerate(columns):
+        use_row = rank[p_idx, j] < k_idx
+        if use_row.any():
+            column = hybrid[col].astype(object)
+            column[use_row] = x[col].iloc[0]
+            hybrid[col] = pd.Series(column, index=hybrid.index).infer_objects()
+
+    if result.task == "classification":
+        label = int(result.pipeline.predict(x)[0])
+        proba = _full_proba(result.pipeline, result.pipeline.predict_proba(hybrid), len(result.classes))
+        f = proba[:, label]
+        value = float(_full_proba(result.pipeline, result.pipeline.predict_proba(x), len(result.classes))[0, label])
+        unit = f"probability of {result.classes[label]}"
+    else:
+        f = result.pipeline.predict(hybrid).astype(float)
+        value = float(result.pipeline.predict(x)[0])
+        unit = result.target
+    f = f.reshape(permutations, m + 1)
+    steps = np.diff(f, axis=1)  # (P, m): the change at each step
+    effects = np.zeros(m)
+    for p in range(permutations):
+        effects[orders[p]] += steps[p]
+    effects /= permutations
+    base = float(f[:, 0].mean())
+    # sampling leaves a small gap: share it out so the effects add up exactly
+    gap = value - base - effects.sum()
+    if np.abs(effects).sum() > 0:
+        effects += gap * np.abs(effects) / np.abs(effects).sum()
+    table = pd.DataFrame({
+        "Column": columns,
+        "Value": [row.iloc[0][c] if c in row.columns else np.nan for c in columns],
+        "Effect": effects,
+    })
+    table = table.reindex(table["Effect"].abs().sort_values(ascending=False).index).reset_index(drop=True)
+    return table, base, value, unit
+
+
 def per_class_scores(result):
     """Precision, recall and F1 for each class on the test rows."""
     from sklearn.metrics import precision_recall_fscore_support

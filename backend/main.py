@@ -21,7 +21,7 @@ import pandas as pd
 import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
-from modules import apiclient, databases, sources
+from modules import apiclient, databases, insights, project, quality, sources
 
 
 class LazyModule:
@@ -618,6 +618,9 @@ def inject_layout_css():
 
 # ── Session state ────────────────────────────────────────────────────────────
 DATA_KEYS = ("file_id", "file_name", "raw_df", "cleaned_df", "dataset", "clean_info")
+# data quality fixes: the data before them, the fixes applied (fix, column),
+# and a counter that changes the data's cache token
+FIX_KEYS = ("raw_base", "quality_fixes", "data_version")
 
 
 def set_dataset(file_id, name, df):
@@ -625,6 +628,8 @@ def set_dataset(file_id, name, df):
     for key in list(st.session_state.keys()):
         if isinstance(key, str) and key.startswith(WIDGET_PREFIXES):
             del st.session_state[key]
+    for key in FIX_KEYS:
+        st.session_state.pop(key, None)
     st.session_state.file_id = file_id
     st.session_state.file_name = name
     st.session_state.raw_df = df
@@ -634,7 +639,7 @@ def set_dataset(file_id, name, df):
 
 
 def clear_dataset():
-    for key in DATA_KEYS:
+    for key in DATA_KEYS + FIX_KEYS:
         st.session_state.pop(key, None)
 
 
@@ -694,6 +699,9 @@ def use_data(source, df, meta, refresh=False):
         return
     # refresh: same columns, so the analysis choices still apply
     st.session_state.file_id = file_id
+    if st.session_state.get("quality_fixes"):  # apply the same fixes to the new data
+        st.session_state.raw_base = df
+        df, st.session_state.quality_fixes = quality.replay(df, st.session_state.quality_fixes)
     st.session_state.raw_df = df
     info = st.session_state.get("clean_info")
     if st.session_state.get("cleaned_df") is not None and info:
@@ -713,6 +721,8 @@ def describe_source(source):
         return f"{what} · {source['conn'].describe()}"
     if kind == "paste":
         return "Pasted data"
+    if kind == "project":
+        return source["name"]
     return "Sample sales data"
 
 
@@ -1388,6 +1398,138 @@ def upload_panel(upload):
     return True
 
 
+# ── Project files ────────────────────────────────────────────────────────────
+# A project (.automator) holds the data (as it was before any quality fixes),
+# the filled-in copy, and the user's choices: quality fixes, widget settings,
+# the dashboard and the model settings. No URLs, passwords or pickled
+# objects: the model is trained again when the project is opened.
+PROJECT_SKIP = ("mdl_run", "mdl_last_prediction", "mdl_auto", "mdl_in_", "mdl_form", "mdl_view")
+
+
+def project_state():
+    ss = st.session_state
+    source = ss.get("source") or {}
+    widgets = {k: v for k, v in ss.items()
+               if isinstance(k, str) and k.startswith(WIDGET_PREFIXES) and not k.startswith(PROJECT_SKIP)}
+    run = ss.get(MODEL_RUN)
+    model = None
+    if run is not None and run["config"]["token"][1] == ss.dataset:
+        model = {k: v for k, v in run["config"].items() if k != "token"}
+    return {
+        "name": ss.file_name,
+        "source_kind": source.get("kind", "file"),
+        "dataset": ss.dataset,
+        "clean_info": ss.get("clean_info"),
+        "quality_fixes": [list(f) for f in ss.get("quality_fixes", [])],
+        "widgets": project.keep_safe(widgets),
+        "dashboard": project.keep_safe({"items": [{k: v for k, v in item.items() if k != "id"}
+                                                  for item in dash_items()]}).get("items", []),
+        "dashboard_settings": project.keep_safe({k: ss[k] for k in DASH_SETTINGS if k in ss}),
+        "model": project.keep_safe(model) if model else None,
+    }
+
+
+def project_menu():
+    loaded = st.session_state.get("raw_df") is not None
+    with st.popover("Project", icon=":material/folder:", width="stretch",
+                    help="Save everything (data, fixes, cleaning, settings, dashboard and model "
+                    "settings) in one file, and open it again later."):
+        if loaded:
+            state = project_state()
+            base = st.session_state.get("raw_base")
+            raw = st.session_state.raw_df if base is None else base
+            cleaned = st.session_state.cleaned_df
+            st.download_button(
+                "Save project", lambda: project.to_bytes(state, raw, cleaned),
+                file_name=f"{safe_name(st.session_state.file_name)}.{project.EXTENSION}",
+                mime="application/zip", icon=":material/save:", type="primary", width="stretch",
+                key="project_save", on_click="ignore",
+                help="Models aren't saved in the file: they're trained again when it's opened.",
+            )
+        st.file_uploader("Open a project", type=[project.EXTENSION],
+                         key=f"project_upload_{st.session_state.get('project_key', 0)}", on_change=open_project)
+        error = st.session_state.pop("project_error", None)
+        if error:
+            st.error(error, icon=":material/error:")
+
+
+def open_project():
+    import hashlib
+
+    key = f"project_upload_{st.session_state.get('project_key', 0)}"
+    upload = st.session_state.get(key)
+    st.session_state.project_key = st.session_state.get("project_key", 0) + 1  # empty the uploader
+    if upload is None:
+        return
+    content = upload.getvalue()
+    try:
+        manifest, raw, cleaned = project.from_bytes(content)
+    except project.ProjectError as e:
+        st.session_state.project_error = f"Couldn't open the project: {e}"
+        return
+    except Exception:
+        st.session_state.project_error = "Couldn't open the project: the file is damaged."
+        return
+    ss = st.session_state
+    name = str(manifest.get("name") or upload.name)[:200]
+    set_source({"kind": "project", "name": name})
+    set_dataset(("project", hashlib.sha1(content).hexdigest()), name, raw)
+
+    fixes = manifest.get("quality_fixes")
+    fixes = [tuple(f) for f in fixes if isinstance(f, list) and len(f) == 2 and f[0] in quality.FIXES] \
+        if isinstance(fixes, list) else []
+    if fixes:
+        fixed, applied = quality.replay(raw, fixes)
+        if applied:
+            ss.raw_base, ss.quality_fixes, ss.raw_df = raw, applied, fixed
+    info = manifest.get("clean_info")
+    if cleaned is not None and isinstance(info, dict) and info.get("method") in CLEAN_METHODS:
+        ss.cleaned_df = cleaned
+        ss.clean_info = {"method": info["method"], "columns": list(info.get("columns") or [])}
+        ss.dataset = "Cleaned" if manifest.get("dataset") == "Cleaned" else "Original"
+
+    widgets = manifest.get("widgets")
+    for k, v in (widgets.items() if isinstance(widgets, dict) else ()):
+        if k.startswith(WIDGET_PREFIXES) and not k.startswith(PROJECT_SKIP):
+            try:
+                ss[k] = v
+            except Exception:  # a key Streamlit won't let us set: leave it at its default
+                continue
+    ss.dash_items = []
+    for item in valid_items(manifest.get("dashboard")):
+        if all(c in ss.raw_df.columns for c in item_columns(item)):
+            add_to_dashboard(item, toast=False)
+    settings = manifest.get("dashboard_settings")
+    for k, v in (settings.items() if isinstance(settings, dict) else ()):
+        if k in DASH_SETTINGS:
+            ss[k] = v
+    model = manifest.get("model")
+    if isinstance(model, dict) and model.get("target") in ss.raw_df.columns:
+        ss.project_retrain = model
+    st.toast(f"Opened {name}.", icon=":material/folder_open:")
+
+
+def retrain_project_model(df, token):
+    """The project's model, trained again on the opened data."""
+    model = st.session_state.pop("project_retrain", None)
+    if model is None:
+        return
+    try:
+        config = {
+            "token": token, "target": model["target"], "task": model["task"],
+            "features": tuple(c for c in model["features"] if c in df.columns),
+            "models": tuple(model["models"]), "test_size": float(model["test_size"]),
+            "tune": bool(model["tune"]), "balance": bool(model.get("balance", False)),
+        }
+    except (KeyError, TypeError, ValueError):
+        return
+    if not config["features"] or not config["models"]:
+        return
+    error = run_training(df, config)
+    if error:
+        st.warning(f"The project's model couldn't be trained again. {error}", icon=":material/warning:")
+
+
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 def sidebar():
     """Data source, cleaning and dataset choice. Returns True when data is loaded."""
@@ -1404,6 +1546,7 @@ def sidebar():
         )
         st.caption("Or load data from")
         source_buttons()
+        project_menu()
 
         source = st.session_state.get("source")
         if upload is not None:
@@ -1420,6 +1563,12 @@ def sidebar():
                 use_data(source, sources.normalise(sources.read_pasted(source["text"])), {})
             st.info(f"Using pasted data ({len(st.session_state.raw_df):,} rows).", icon=":material/content_paste:")
             st.button("Close pasted data", on_click=clear_source, icon=":material/close:")
+        elif source and source["kind"] == "project":
+            if st.session_state.get("raw_df") is None:
+                clear_source()
+                return False
+            st.info(f"Opened project: {source['name']}.", icon=":material/folder_open:")
+            st.button("Close project", on_click=clear_source, icon=":material/close:")
         elif source and source["kind"] == "sample":
             if st.session_state.get("file_id") != "sample":
                 set_dataset("sample", "Sample sales data", sample_dataset())
@@ -1526,7 +1675,7 @@ def current_data():
         df = st.session_state.cleaned_df
     else:
         df = st.session_state.raw_df
-    return df, (str(st.session_state.file_id), st.session_state.dataset)
+    return df, (str(st.session_state.file_id), st.session_state.dataset, st.session_state.get("data_version", 0))
 
 
 # ── Pages ────────────────────────────────────────────────────────────────────
@@ -1605,6 +1754,139 @@ def overview_tab(df, token):
     if n_rows > PREVIEW_ROWS:
         st.caption(f"First {PREVIEW_ROWS:,} of {n_rows:,} rows.")
     st.dataframe(df.head(PREVIEW_ROWS))
+
+
+# ── Insights: data quality and findings ─────────────────────────────────────
+SEVERITY_BADGES = {"fix": ":orange-badge[Should fix]", "check": ":blue-badge[Worth a look]",
+                   "info": ":gray-badge[Good to know]"}
+MAX_FINDINGS_SHOWN = 15
+
+
+@st.cache_data(show_spinner="Checking the data...", max_entries=16)
+def quality_report(token, _df):
+    return quality.check(_df)
+
+
+@st.cache_data(show_spinner="Looking for patterns...", max_entries=16)
+def find_insights(token, _df):
+    return insights.find(_df)
+
+
+def apply_quality_fixes(fixes):
+    """Make raw_df the original data with these (fix, column) applied."""
+    base = st.session_state.get("raw_base")
+    if base is None:
+        base = st.session_state.raw_df
+    before = list(st.session_state.raw_df.columns)
+    df, applied = quality.replay(base, fixes)
+    if applied:
+        st.session_state.raw_base = base
+        st.session_state.quality_fixes = applied
+    else:
+        st.session_state.pop("raw_base", None)
+        st.session_state.pop("quality_fixes", None)
+    st.session_state.raw_df = df
+    st.session_state.data_version = st.session_state.get("data_version", 0) + 1
+    # the filled-in copy and the model were made from the data before the fix
+    had_cleaned = st.session_state.get("cleaned_df") is not None
+    reset_cleaning()
+    st.session_state.pop("clean_info", None)
+    for key in (MODEL_RUN, "mdl_last_prediction"):
+        st.session_state.pop(key, None)
+    if list(df.columns) != before:
+        # a column was removed or put back: choices made for the old columns are reset
+        for key in list(st.session_state.keys()):
+            if isinstance(key, str) and key.startswith(WIDGET_PREFIXES):
+                del st.session_state[key]
+    prune_dashboard(df)
+    if had_cleaned:
+        st.toast("The data changed, so fill in the missing values again if you need to.",
+                 icon=":material/info:")
+
+
+def fix_issues(issues):
+    done = list(st.session_state.get("quality_fixes", []))
+    apply_quality_fixes(done + [(i.fix, i.column) for i in issues])
+
+
+def undo_fix(index):
+    done = list(st.session_state.get("quality_fixes", []))
+    apply_quality_fixes(done[:index] + done[index + 1:])
+
+
+def describe_fix(fix, column):
+    label = {
+        "placeholders_to_missing": "Placeholders made empty", "to_number": "Converted to numbers",
+        "to_date": "Converted to dates", "trim": "Spaces trimmed", "merge_variants": "Spellings merged",
+        "negative_to_missing": "Negative values made empty", "over_120_to_missing": "Ages over 120 made empty",
+        "drop_column": "Column removed", "drop_duplicates": "Duplicate rows removed",
+    }.get(fix, fix)
+    return label if column is None else f"{label}: **{column}**"
+
+
+def insights_tab(df, token):
+    left, right = split("insights")
+    with left:
+        quality_section()
+    with right:
+        findings_section(df, token)
+
+
+def quality_section():
+    raw = st.session_state.raw_df
+    st.subheader("Data quality", anchor=False)
+    st.caption("Problems that can mislead the analysis, with a fix where one is safe. "
+               "Fixes change the original data; you can undo them.")
+    issues = quality_report((str(st.session_state.file_id), st.session_state.get("data_version", 0)), raw)
+    done = st.session_state.get("quality_fixes", [])
+    counts = quality.summary(issues)
+    if issues:
+        st.markdown(" · ".join(f"{SEVERITY_BADGES[s]} **{counts[s]}**" for s in ("fix", "check", "info")))
+
+    to_fix = quality.fixable(issues)
+    if len(to_fix) > 1:
+        st.button(f"Fix all {len(to_fix)}", type="primary", icon=":material/auto_fix_high:",
+                  on_click=fix_issues, args=(to_fix,), key="quality_fix_all",
+                  help="Applies every fix marked Should fix.")
+    if done:
+        with st.expander(f"Applied fixes ({len(done)})", icon=":material/history:"):
+            for n, (fix, column) in enumerate(done):
+                row = st.columns([4, 1], vertical_alignment="center")
+                row[0].markdown(describe_fix(fix, column))
+                row[1].button("Undo", key=f"quality_undo_{n}", on_click=undo_fix, args=(n,),
+                              icon=":material/undo:")
+            st.button("Undo all", key="quality_undo_all", on_click=apply_quality_fixes, args=([],),
+                      icon=":material/restart_alt:")
+    if not issues:
+        st.success("No problems found.", icon=":material/check_circle:")
+        return
+    for n, issue in enumerate(issues):
+        with st.container(border=True):
+            st.markdown(f"{SEVERITY_BADGES[issue.severity]} **{issue.title}**")
+            st.markdown(issue.detail)
+            if issue.examples:
+                st.caption("For example: " + ", ".join(f"`{e}`" for e in issue.examples))
+            if issue.fix:
+                st.button(issue.fix_label or "Fix", key=f"quality_fix_{n}", on_click=fix_issues,
+                          args=([issue],), icon=":material/build:")
+
+
+def findings_section(df, token):
+    st.subheader("Findings", anchor=False)
+    note = " (the filled-in copy)" if st.session_state.dataset == "Cleaned" else ""
+    st.caption(f"Patterns in the data{note}, in plain words. They show what goes together, "
+               "not what causes what.")
+    found = find_insights(token, df)
+    if not found:
+        st.info("Nothing stands out. Findings need at least 10 rows and some numeric or "
+                "category columns.", icon=":material/search_off:")
+        return
+    st.markdown("\n".join(f"- {i.text}  \n  _{i.statistic}_" for i in found[:MAX_FINDINGS_SHOWN]))
+    if len(found) > MAX_FINDINGS_SHOWN:
+        st.caption(f"The {MAX_FINDINGS_SHOWN} strongest of {len(found)} findings.")
+    dashboard_button({"kind": "insights", "title": "Key findings", "width": "full"}, "dash_add_insights")
+    download_csv(pd.DataFrame([{"Finding": i.text.replace("**", ""), "Evidence": i.statistic} for i in found]),
+                 "findings", key="dl_findings", index=False, label="Download findings")
 
 
 def statistics_tab(df, token):
@@ -2292,7 +2574,7 @@ def prediction_panel(result, run_id):
         submitted = st.form_submit_button("Predict", type="primary", icon=":material/online_prediction:")
     if submitted:
         # kept, so the answer stays on screen when something else reruns the page
-        st.session_state.mdl_last_prediction = (run_id, modeltrainer.predict(result, pd.DataFrame([values])))
+        st.session_state.mdl_last_prediction = (run_id, modeltrainer.predict(result, pd.DataFrame([values])), values)
     last = st.session_state.get("mdl_last_prediction")
     if last is not None and last[0] == run_id:
         out = last[1]
@@ -2306,6 +2588,7 @@ def prediction_panel(result, run_id):
             probabilities.index = [str(c) for c in result.classes]
             st.plotly_chart(vizualize(current_theme()).class_probabilities(probabilities.astype(float)),
                             key="model_chart_proba")
+        explain_prediction(result, last[2])
 
     st.markdown("**Predict a file**")
     upload = st.file_uploader(
@@ -2337,6 +2620,48 @@ def prediction_panel(result, run_id):
     st.dataframe(out.head(PREVIEW_ROWS), hide_index=True)
     download_csv(out, f"predictions_{safe_name(result.target)}", key="dl_file_predictions", index=False,
                  label="Download predictions")
+
+
+def plain_number(value, as_percent):
+    return f"{value:.0%}" if as_percent else f"{value:,.4g}"
+
+
+def explain_prediction(result, values):
+    """Why the model predicted this: each column's push up or down."""
+    try:
+        table, base, value, unit = modeltrainer.explain(result, pd.DataFrame([values]))
+    except Exception as e:  # an explanation is extra: the prediction is still shown
+        st.caption(f"Couldn't explain this prediction: {e}")
+        return
+    as_percent = result.task == "classification"
+    st.markdown("**Why this prediction**")
+    moves = []
+    for _, row in table.head(3).iterrows():
+        if abs(row["Effect"]) < 1e-12:
+            continue
+        way = "raised" if row["Effect"] > 0 else "lowered"
+        size = f"{abs(row['Effect']) * 100:.0f} points" if as_percent else f"{abs(row['Effect']):,.3g}"
+        moves.append(f"**{row['Column']}** = {_short_value(row['Value'])} {way} it by {size}")
+    start = (f"For a typical row the model gives a {plain_number(base, True)} {unit}; for this row, "
+             f"{plain_number(value, True)}." if as_percent else
+             f"For a typical row the model predicts **{unit}** = {plain_number(base, False)}; for this row, "
+             f"{plain_number(value, False)}.")
+    st.markdown(start + (" " + "; ".join(moves) + "." if moves else ""))
+    st.plotly_chart(vizualize(current_theme()).prediction_effects(table, as_percent=as_percent),
+                    key="model_chart_explain")
+    st.caption("Each bar is how much that value moved the prediction away from the typical row "
+               "(Shapley values, estimated by swapping the values into typical test rows in random "
+               "orders). The bars add up to the difference.")
+
+
+def _short_value(value, limit=30):
+    if isinstance(value, float):
+        text = f"{value:,.4g}"
+    elif isinstance(value, pd.Timestamp):
+        text = value.date().isoformat()
+    else:
+        text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def feature_input(col, kind, source, key):
@@ -2376,10 +2701,12 @@ DASH_KINDS = {
     "stat": (":material/functions:", "Statistics"),
     "outliers": (":material/scatter_plot:", "Outliers"),
     "model": (":material/model_training:", "Model results"),
+    "insights": (":material/lightbulb: ", "Key findings"),
 }
 DASH_SAMPLE_ROWS = 20
 DASH_OUTLIER_ROWS = 20
 DASH_MAX_CROSSTABS = 6
+DASH_MAX_FINDINGS = 8
 LAYOUT_VERSION = 1
 # what makes two items the same (title and width are presentation)
 DASH_IDENTITY = ("kind", "func", "columns", "stat_type", "metrics", "method", "params", "chart_columns")
@@ -2494,6 +2821,12 @@ def build_card(item, df, token, theme, run=None):
         outlier_blocks(card, item, df, token, theme)
     elif kind == "model":
         model_blocks(card, token, theme, run)
+    elif kind == "insights":
+        found = find_insights(token, df)[:DASH_MAX_FINDINGS]
+        if found:
+            card.blocks.append(Block("text", insights.as_markdown(found)))
+        else:
+            card.skipped = "No findings for this data."
     return card
 
 
@@ -2598,7 +2931,8 @@ def model_blocks(card, token, theme, run):
 # ── Suggested dashboard ──────────────────────────────────────────────────────
 def suggested_items(df):
     """A starting dashboard: key figures, a few charts picked from the columns."""
-    items = [{"kind": "kpis", "title": "Key figures", "width": "full"}]
+    items = [{"kind": "kpis", "title": "Key figures", "width": "full"},
+             {"kind": "insights", "title": "Key findings", "width": "full"}]
     numeric = [c for c in column_options(df, "numeric") if not looks_like_id(df, c)]
     categorical = [c for c in column_options(df, "categorical")
                    if good_default(df, c, "categorical", "") and c not in numeric]
@@ -2690,7 +3024,7 @@ def item_editor(index, item, count):
 
 def add_menu(df):
     with st.popover("Add", icon=":material/add:", width="stretch"):
-        for kind in ("kpis", "columns", "sample"):
+        for kind in ("kpis", "insights", "columns", "sample"):
             icon, label = DASH_KINDS[kind]
             item = {"kind": kind, "title": label, "width": "full"}
             st.button(label, icon=icon, key=f"dash_add_{kind}", on_click=add_to_dashboard, args=(item,),
@@ -2712,6 +3046,26 @@ def layout_json():
                       indent=2, default=list)
 
 
+def valid_items(raw_items):
+    """Dashboard items from a file, keeping only well-formed ones."""
+    items = []
+    for raw in raw_items if isinstance(raw_items, list) else []:
+        if not isinstance(raw, dict) or raw.get("kind") not in DASH_KINDS:
+            continue
+        item = {k: v for k, v in raw.items() if isinstance(k, str) and k != "id"}
+        for name in ("columns", "params", "metrics", "chart_columns"):
+            if isinstance(item.get(name), list):
+                item[name] = tuple(tuple(v) if isinstance(v, list) else v for v in item[name])
+        if item["kind"] == "chart" and item.get("func") not in CHART_FUNCS:
+            continue
+        if item["kind"] == "stat" and item.get("stat_type") not in STAT_TYPES:
+            continue
+        if item["kind"] == "outliers" and item.get("method") not in OUTLIER_METHODS:
+            continue
+        items.append(item)
+    return items
+
+
 def load_layout():
     import json
 
@@ -2722,21 +3076,7 @@ def load_layout():
         layout = json.loads(upload.getvalue())
         if not isinstance(layout, dict) or "automator_dashboard" not in layout:
             raise ValueError("this isn't a dashboard layout saved by The Automator.")
-        items = []
-        for raw in layout.get("items", []):
-            if not isinstance(raw, dict) or raw.get("kind") not in DASH_KINDS:
-                continue
-            item = {k: v for k, v in raw.items() if isinstance(k, str)}
-            for name in ("columns", "params", "metrics", "chart_columns"):
-                if isinstance(item.get(name), list):
-                    item[name] = tuple(tuple(v) if isinstance(v, list) else v for v in item[name])
-            if item["kind"] == "chart" and item.get("func") not in CHART_FUNCS:
-                continue
-            if item["kind"] == "stat" and item.get("stat_type") not in STAT_TYPES:
-                continue
-            if item["kind"] == "outliers" and item.get("method") not in OUTLIER_METHODS:
-                continue
-            items.append(item)
+        items = valid_items(layout.get("items", []))
     except (ValueError, UnicodeDecodeError) as e:
         st.session_state.dash_layout_error = f"Couldn't load the layout: {e}"
         return
@@ -2937,6 +3277,7 @@ def show_block(block, key):
 
 TABS = {
     ":material/table_view: Overview": overview_tab,
+    ":material/lightbulb: Insights": insights_tab,
     ":material/functions: Statistics": statistics_tab,
     ":material/bar_chart: Visualize": visualize_tab,
     ":material/scatter_plot: Outliers": outliers_tab,
@@ -3006,6 +3347,7 @@ def main():
         f"{df.shape[0]:,} rows × {df.shape[1]:,} columns · "
         f"{st.session_state.dataset.lower()} data"
     )
+    retrain_project_model(df, token)
 
     # Only the open tab's code runs (on_change="rerun"), so a click in one
     # tab doesn't recompute the other three.
