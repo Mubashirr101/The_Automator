@@ -14,7 +14,8 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 
 ### **Key Features**  
 - 📁 **Upload CSV Files**: Upload a CSV in the sidebar, or try the app with built-in sample data. Comma, semicolon, tab or pipe delimited; UTF-8 or Latin-1/Windows-1252; `1,234`-style numbers are read as numbers.  
-- 🧹 **Automatic Cleaning**: Fill in missing values with a machine-learning imputer, then switch between the original and cleaned data.  
+- 🧹 **Automatic Cleaning**: Pick the columns to fill and a method: **Smart fill** (a machine-learning imputer that predicts each value from the other columns; large files train several columns in parallel) or **Quick fill** (median for numbers and dates, most common value for text; instant). Then switch between the original and cleaned data. Cleaned results are cached on disk (`~/.cache/the_automator/cleaned`, last 20 results; set `AUTOMATOR_CACHE_DIR` to move it), so re-cleaning the same file is instant, even after a restart.  
+- 🌗 **Light and Dark Mode**: Follows your system setting; switch any time in ⋮ menu → Settings. Charts are drawn to match the theme.  
 - 🗂️ **Overview**: Row/column counts, missing values, duplicates, a per-column summary and a data preview.  
 - 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
 - 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  

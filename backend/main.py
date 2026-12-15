@@ -9,7 +9,10 @@
 # st.session_state and the expensive steps (reading, cleaning, statistics,
 # charts) are cached.
 import csv
+import hashlib
 import io
+import os
+import pathlib
 
 import numpy as np
 import pandas as pd
@@ -227,10 +230,58 @@ def load_csv(file_bytes):
     return df
 
 
-@st.cache_data(show_spinner=False)
-def clean_data(df):
-    # NaNImputer trains a model per column, so only ever run it once per dataset
-    return clean(df.copy())
+# Cleaned data is also saved to disk, so filling the same file with the same
+# settings again is instant, even after a server restart or a re-upload.
+CLEAN_CACHE_DIR = pathlib.Path(
+    os.environ.get("AUTOMATOR_CACHE_DIR", pathlib.Path.home() / ".cache" / "the_automator")
+) / "cleaned"
+CLEAN_CACHE_MAX_FILES = 20  # oldest results are deleted beyond this
+CLEANING_VERSION = 2  # bump when a change to the cleaning code changes its results
+
+CLEAN_METHODS = {
+    "Smart fill": "smart",
+    "Quick fill": "quick",
+}
+
+
+def data_fingerprint(df):
+    # identifies a dataset by its contents (an upload's file id changes per upload)
+    digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=True).to_numpy().tobytes())
+    digest.update(repr([(str(c), str(t)) for c, t in df.dtypes.items()]).encode())
+    return digest.hexdigest()
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def clean_data(fingerprint, method, columns, _df):
+    key = hashlib.sha256(repr((CLEANING_VERSION, fingerprint, method, columns)).encode()).hexdigest()
+    path = CLEAN_CACHE_DIR / f"{key}.pkl"
+    try:
+        cleaned = pd.read_pickle(path)  # our own file, written below
+        path.touch()  # mark as recently used
+        return cleaned
+    except Exception:
+        pass
+    cleaned = clean(_df.copy(), method, list(columns))
+    try:
+        CLEAN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        cleaned.to_pickle(tmp)
+        tmp.replace(path)  # atomic: no half-written files
+        old = sorted(CLEAN_CACHE_DIR.glob("*.pkl"), key=lambda p: p.stat().st_mtime)
+        for stale in old[:-CLEAN_CACHE_MAX_FILES]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass  # the disk cache is optional (e.g. read-only disk)
+    return cleaned
+
+
+def looks_like_free_text(df, col):
+    # long text such as names or reviews: too many distinct values to predict
+    s = df[col]
+    if s.dtype != object:
+        return False
+    known = s.dropna()
+    return known.nunique() > 200 or (len(known) > 50 and known.nunique() > 0.5 * len(known))
 
 
 def sample_dataset(n=500):
@@ -295,8 +346,11 @@ def column_summary(token, _df):
 
 
 @st.cache_data(show_spinner="Drawing chart...", max_entries=48)
-def render_chart(token, func_name, columns, _df):
-    """Returns ("image", png bytes), ("plotly", figure) or ("error", message)."""
+def render_chart(token, func_name, columns, theme, _df):
+    """Returns ("image", png bytes), ("plotly", figure) or ("error", message).
+
+    Matplotlib charts are images, so they're drawn in the colours of the
+    current light/dark theme (cached separately for each)."""
     import matplotlib.pyplot as plt
 
     numeric = _df.select_dtypes(include="number")
@@ -304,15 +358,17 @@ def render_chart(token, func_name, columns, _df):
         # infinite values can't be drawn: treat them as missing
         _df = _df.copy()
         _df[numeric.columns] = numeric.replace([np.inf, -np.inf], np.nan)
-    try:
-        fig = getattr(vizualize(), func_name)(_df, *columns)
-    except Exception as e:  # shown as a message instead of crashing the app
-        return "error", str(e) or type(e).__name__
-    if hasattr(fig, "savefig"):
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
-        plt.close(fig)
-        return "image", buf.getvalue()
+    viz = vizualize(theme)
+    with viz.themed():
+        try:
+            fig = getattr(viz, func_name)(_df, *columns)
+        except Exception as e:  # shown as a message instead of crashing the app
+            return "error", str(e) or type(e).__name__
+        if hasattr(fig, "savefig"):
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+            plt.close(fig)
+            return "image", buf.getvalue()
     return "plotly", fig
 
 
@@ -323,6 +379,12 @@ def detect_outliers(token, method, columns, params, _df):
         return "ok", OutlierDetector(_df).detect(method, columns, **dict(params))
     except Exception as e:  # shown as a message instead of crashing the app
         return "error", str(e) or type(e).__name__
+
+
+def current_theme():
+    # "light" or "dark": the theme the user's browser shows (Settings menu,
+    # or their system setting by default)
+    return "dark" if st.context.theme.type == "dark" else "light"
 
 
 def column_options(df, kind):
@@ -400,10 +462,14 @@ def download_csv(table, name, key, index=True, label="Download CSV", container=s
 
 
 # ── Session state ────────────────────────────────────────────────────────────
-DATA_KEYS = ("file_id", "file_name", "raw_df", "cleaned_df", "dataset")
+DATA_KEYS = ("file_id", "file_name", "raw_df", "cleaned_df", "dataset", "clean_info")
 
 
 def set_dataset(file_id, name, df):
+    # choices made for the previous dataset (its columns) don't apply to this one
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(WIDGET_PREFIXES):
+            del st.session_state[key]
     st.session_state.file_id = file_id
     st.session_state.file_name = name
     st.session_state.raw_df = df
@@ -453,51 +519,91 @@ def sidebar():
         return True
 
 
+def reset_cleaning():
+    st.session_state.cleaned_df = None
+    st.session_state.dataset = "Original"
+
+
 def cleaning_panel():
     raw = st.session_state.raw_df
     cleaned = st.session_state.cleaned_df
 
     st.divider()
     st.subheader("Cleaning", anchor=False)
-    n_missing = int(raw.isna().sum().sum())
+    missing = raw.isna().sum()
+    n_missing = int(missing.sum())
 
     if cleaned is not None:
         remaining = int(cleaned.isna().sum().sum())
         st.success(f"{n_missing - remaining:,} missing values filled in.", icon=":material/check_circle:")
+        info = st.session_state.get("clean_info", {})
+        if info:
+            st.caption(f"{info['method']} · {len(info['columns'])} column{'s' * (len(info['columns']) != 1)}")
         dropped = [c for c in raw.columns if c not in cleaned.columns]
         if dropped:
-            st.caption(f"Columns removed by the imputer: {', '.join(map(str, dropped))}")
-    elif n_missing == 0:
-        st.info("No missing values: nothing to clean.", icon=":material/check:")
-    else:
-        cols_with_missing = int(raw.isna().any().sum())
-        st.write(f"**{n_missing:,}** missing values in **{cols_with_missing}** columns.")
-        if st.button(
-            "Fill missing values",
-            type="primary",
-            icon=":material/auto_fix_high:",
-            help="Uses verstack's NaNImputer, which predicts each missing value from the "
-            "other columns with a machine-learning model. This can take a minute on large files.",
-        ):
-            with st.spinner("Filling missing values... this can take a minute on large files."):
-                try:
-                    st.session_state.cleaned_df = clean_data(raw)
-                except Exception as e:
-                    st.error(f"Cleaning failed: {e}")
-                    return
-            st.session_state.dataset = "Cleaned"
-            st.rerun()
-
-    if cleaned is None:
-        st.session_state.dataset = "Original"
+            st.caption(f"Removed (over half empty, or one known value): {', '.join(map(str, dropped))}")
+        unfilled = [c for c in info.get("columns", []) if c in cleaned.columns and cleaned[c].isna().any()]
+        if unfilled:
+            st.warning(f"Couldn't fill: {', '.join(map(str, unfilled))}", icon=":material/warning:")
+        st.radio(
+            "Analyse",
+            ["Original", "Cleaned"],
+            key="dataset",
+            horizontal=True,
+            help="Which version of the data the tabs use.",
+        )
+        st.button("Change cleaning settings", on_click=reset_cleaning, icon=":material/tune:")
         return
-    st.radio(
-        "Analyse",
-        ["Original", "Cleaned"],
-        key="dataset",
+
+    st.session_state.dataset = "Original"
+    if n_missing == 0:
+        st.info("No missing values: nothing to clean.", icon=":material/check:")
+        return
+
+    with_missing = [c for c in raw.columns if missing[c] > 0]
+    st.write(f"**{n_missing:,}** missing values in **{len(with_missing)}** columns.")
+    method_label = st.radio(
+        "Method",
+        list(CLEAN_METHODS),
+        key="clean_method",
         horizontal=True,
-        help="Which version of the data the tabs use.",
+        help="**Smart fill** predicts each missing value from the other columns with a "
+        "machine-learning model. Columns that are over half empty, or have only one known "
+        "value, are removed instead.\n\n**Quick fill** uses each column's median (numbers) "
+        "or most common value (text). Instant, but ignores how columns relate.",
     )
+    # pre-select what can sensibly be filled: not IDs, free text or empty columns
+    default = [
+        c for c in with_missing
+        if missing[c] < len(raw) and not looks_like_id(raw, c) and not looks_like_free_text(raw, c)
+    ]
+    columns = st.multiselect(
+        "Columns to fill",
+        with_missing,
+        default=default,
+        key="clean_cols",
+        format_func=lambda c: f"{c} ({missing[c]:,} missing)",
+        help="Columns with missing values. IDs, free text (names, comments) and empty "
+        "columns aren't selected by default: their values can't be predicted.",
+    )
+    if st.button(
+        "Fill missing values",
+        type="primary",
+        icon=":material/auto_fix_high:",
+        disabled=not columns,
+    ):
+        method = CLEAN_METHODS[method_label]
+        with st.spinner("Filling missing values..."):
+            try:
+                st.session_state.cleaned_df = clean_data(
+                    data_fingerprint(raw), method, tuple(columns), raw
+                )
+            except Exception as e:
+                st.error(f"Cleaning failed: {e}")
+                return
+        st.session_state.clean_info = {"method": method_label, "columns": list(columns)}
+        st.session_state.dataset = "Cleaned"
+        st.rerun()
 
 
 def current_data():
@@ -711,7 +817,7 @@ def visualize_tab(df, token):
             labels = " / ".join(label for label, _ in singles)
             st.info(f"Choose a different column for each of {labels}.", icon=":material/info:")
             return
-        kind, output = render_chart(token, func_name, tuple(chosen), df)
+        kind, output = render_chart(token, func_name, tuple(chosen), current_theme(), df)
         if kind == "error":
             st.warning(f"Couldn't draw this chart: {output}", icon=":material/warning:")
         elif kind == "plotly":
@@ -834,7 +940,7 @@ def show_outlier_result(df, result, family):
         y_col = st.selectbox("Chart column", cols, key="out_chart_col")
     chart_outliers = is_outlier if family == "multi_column" else result.flags[y_col]
     st.plotly_chart(
-        vizualize().outlier_overview(df, chart_outliers, x_col, y_col),
+        vizualize(current_theme()).outlier_overview(df, chart_outliers, x_col, y_col),
         key="outlier_chart",
     )
 
@@ -869,8 +975,9 @@ TABS = {
     ":material/bar_chart: Visualize": visualize_tab,
     ":material/scatter_plot: Outliers": outliers_tab,
 }
-# keys of the tabs' widgets (download buttons excluded: buttons have no state)
-TAB_WIDGET_PREFIXES = ("stat_", "viz_", "out_")
+# keys of the widgets whose choices are kept (download buttons excluded:
+# buttons have no state)
+WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_")
 
 
 def keep_widget_state():
@@ -880,7 +987,7 @@ def keep_widget_state():
     # (This is why .streamlit/config.toml turns off the log message about
     # widgets that have both a default and a session-state value.)
     for key in list(st.session_state.keys()):
-        if isinstance(key, str) and key.startswith(TAB_WIDGET_PREFIXES):
+        if isinstance(key, str) and key.startswith(WIDGET_PREFIXES):
             st.session_state[key] = st.session_state[key]
 
 

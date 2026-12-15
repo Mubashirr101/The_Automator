@@ -1,8 +1,36 @@
 [theme]
+# Light and dark themes: users switch in the app's menu (⋮ > Settings), and
+# by default the app follows their system setting. Colours are chosen for
+# WCAG AA contrast (text 4.5:1, chart marks and controls 3:1) and match the
+# chart colours in backend/modules/DataViz.py (THEMES).
+baseRadius = "0.6rem"
+
+[theme.light]
 primaryColor = "#4F46E5"
 backgroundColor = "#FFFFFF"
 secondaryBackgroundColor = "#F4F5FB"
 textColor = "#1F2937"
+linkColor = "#4338CA"
+borderColor = "#E5E7EB"
+chartCategoricalColors = ["#4F46E5", "#EA580C", "#059669", "#CA8A04", "#DB2777", "#0891B2"]
+
+[theme.light.sidebar]
+backgroundColor = "#F4F5FB"
+secondaryBackgroundColor = "#FFFFFF"
+
+[theme.dark]
+# white button text on #6366F1 is 4.5:1; lighter indigos fall below 3:1
+primaryColor = "#6366F1"
+backgroundColor = "#0E1117"
+secondaryBackgroundColor = "#1A1D29"
+textColor = "#E5E7EB"
+linkColor = "#A5B4FC"
+borderColor = "#2A2F3D"
+chartCategoricalColors = ["#818CF8", "#FB923C", "#34D399", "#FACC15", "#F472B6", "#22D3EE"]
+
+[theme.dark.sidebar]
+backgroundColor = "#151925"
+secondaryBackgroundColor = "#1F2433"
 
 [client]
 # hide the developer menu items (Deploy, Rerun...) from visitors

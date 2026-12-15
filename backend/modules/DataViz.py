@@ -9,6 +9,8 @@
 # "current figure", so concurrent users of the app don't draw on each other's
 # charts. Large or high-cardinality data is trimmed (top categories, sampled
 # rows) so charts stay readable and fast.
+import contextlib
+import threading
 import warnings
 
 import matplotlib
@@ -23,11 +25,77 @@ import plotly.express as px
 import pandas as pd
 import numpy as np
 
-# app colours (match .streamlit/config.toml)
-PRIMARY = "#4F46E5"
-LIGHT = "#A5B4FC"
-ACCENT = "#F97316"
-sns.set_theme(style="whitegrid", palette=[PRIMARY, ACCENT, "#10B981", "#EAB308", "#EC4899", "#06B6D4"])
+from cycler import cycler
+
+# Chart colours for the app's light and dark themes (match .streamlit/config.toml).
+# Data colours have at least 3:1 contrast with their background (WCAG 2.1
+# non-text contrast), so points, lines and bars stay visible in both themes.
+THEMES = {
+    "light": {
+        "primary": "#4F46E5",
+        "muted": "#818CF8",  # secondary data (fills, "normal" points)
+        "accent": "#EA580C",  # highlights (outliers, thresholds)
+        "green": "#059669",
+        "palette": ["#4F46E5", "#EA580C", "#059669", "#CA8A04", "#DB2777", "#0891B2"],
+        "background": "#FFFFFF",
+        "text": "#1F2937",
+        "subtle": "#4B5563",  # tick labels
+        "grid": "#E5E7EB",
+        "missingno": (0.25, 0.25, 0.25),
+    },
+    "dark": {
+        "primary": "#818CF8",
+        "muted": "#6366F1",
+        "accent": "#FB923C",
+        "green": "#34D399",
+        "palette": ["#818CF8", "#FB923C", "#34D399", "#FACC15", "#F472B6", "#22D3EE"],
+        "background": "#0E1117",
+        "text": "#E5E7EB",
+        "subtle": "#9CA3AF",
+        "grid": "#2A2F3D",
+        "missingno": (0.65, 0.70, 0.98),
+    },
+}
+
+
+def _theme_rc(colors):
+    """matplotlib settings for one theme, on top of seaborn's whitegrid look."""
+    rc = dict(sns.axes_style("whitegrid"))
+    line = colors["text"]
+    rc.update(
+        {
+            "figure.facecolor": colors["background"],
+            "axes.facecolor": colors["background"],
+            "savefig.facecolor": colors["background"],
+            "axes.edgecolor": colors["grid"],
+            "grid.color": colors["grid"],
+            "text.color": colors["text"],
+            "axes.labelcolor": colors["text"],
+            "axes.titlecolor": colors["text"],
+            "xtick.color": colors["subtle"],
+            "ytick.color": colors["subtle"],
+            "xtick.labelcolor": colors["subtle"],
+            "ytick.labelcolor": colors["subtle"],
+            "legend.facecolor": colors["background"],
+            "legend.edgecolor": colors["grid"],
+            "legend.labelcolor": colors["text"],
+            "patch.edgecolor": colors["background"],
+            "axes.prop_cycle": cycler(color=colors["palette"]),
+            "boxplot.boxprops.color": line,
+            "boxplot.whiskerprops.color": line,
+            "boxplot.capprops.color": line,
+            "boxplot.flierprops.markeredgecolor": line,
+            "boxplot.medianprops.color": colors["accent"],
+        }
+    )
+    return rc
+
+
+_THEME_RC = {name: _theme_rc(colors) for name, colors in THEMES.items()}
+# matplotlib's settings are global, so charts are drawn one at a time (the
+# server runs each user's session in its own thread)
+_RENDER_LOCK = threading.RLock()
+sns.set_theme(style="whitegrid", palette=THEMES["light"]["palette"])
 
 
 class vizualize:
@@ -42,8 +110,15 @@ class vizualize:
     # text x-axis values allowed in line/area charts (each one becomes a tick)
     MAX_TEXT_AXIS_VALUES = 100
 
-    def __init__(self):
-        pass
+    def __init__(self, theme="light"):
+        self.theme = theme if theme in THEMES else "light"
+        self.c = THEMES[self.theme]
+
+    @contextlib.contextmanager
+    def themed(self):
+        """Draw (and save) matplotlib charts inside this block to use the theme."""
+        with _RENDER_LOCK, matplotlib.rc_context(_THEME_RC[self.theme]):
+            yield
 
     # helpers #
     @staticmethod
@@ -90,7 +165,7 @@ class vizualize:
     def histo(self, df, col):
         # histograms
         fig, ax = self._figure()
-        ax.hist(self._numeric(df, col), bins="auto", alpha=0.85, color=PRIMARY, edgecolor="white")
+        ax.hist(self._numeric(df, col), bins="auto", alpha=0.85, color=self.c["primary"], edgecolor=self.c["background"])
         ax.set_xlabel(col)
         ax.set_ylabel("frequency")
         ax.set_title(f"Histogram of {col}")
@@ -132,7 +207,7 @@ class vizualize:
         if values.nunique() < 2:
             raise ValueError(f"'{col}' has a single value, so it has no density curve")
         fig, ax = self._figure()
-        values.plot.density(ax=ax, color=PRIMARY)
+        values.plot.density(ax=ax, color=self.c["primary"])
         ax.set_xlabel(col)
         ax.set_ylabel("density")
         ax.set_title(f"Density plot of {col}")
@@ -171,7 +246,7 @@ class vizualize:
     def missingness_matrix(self, df):
         # missingness matrix
         fig, ax = self._figure(12, 6)
-        msno.matrix(df, ax=ax, sparkline=False, fontsize=9)
+        msno.matrix(df, ax=ax, sparkline=False, fontsize=9, color=self.c["missingno"])
         ax.set_title("Missingness Matrix")
         fig.tight_layout()
         return fig
@@ -179,7 +254,7 @@ class vizualize:
     def barplots_na(self, df):
         # barplots for na counts
         fig, ax = self._figure(10, 6)
-        df.isna().sum().plot(kind="bar", color=PRIMARY, edgecolor="white", ax=ax)
+        df.isna().sum().plot(kind="bar", color=self.c["primary"], edgecolor=self.c["background"], ax=ax)
         ax.set_title("Missing Values per column")
         ax.set_xlabel("columns")
         ax.set_ylabel("missing values count")
@@ -276,7 +351,7 @@ class vizualize:
         top = df[facet_col].value_counts().index[:6]
         data = self._sample(df[df[facet_col].isin(top)], self.MAX_POINTS)
         grids = sns.FacetGrid(data, col=facet_col, col_order=top, col_wrap=3, height=3.5)
-        grids.map(plt.scatter, x_col, y_col, edgecolor="w", alpha=0.7)
+        grids.map(plt.scatter, x_col, y_col, edgecolor=self.c["background"], alpha=0.7)
         grids.figure.suptitle(f"{x_col} vs {y_col} by {facet_col}", y=1.02)
         return grids.figure
 
@@ -309,7 +384,7 @@ class vizualize:
         # line charts
         data, y_label = self._time_series(df, col1, col2)
         fig, ax = self._figure(10, 6)
-        ax.plot(data[col1], data[col2], marker="o", markersize=3, linestyle="-", color=PRIMARY)
+        ax.plot(data[col1], data[col2], marker="o", markersize=3, linestyle="-", color=self.c["primary"])
         ax.set_title(f"{y_label} vs {col1}", fontsize=16)
         ax.set_xlabel(col1, fontsize=12)
         ax.set_ylabel(y_label, fontsize=12)
@@ -322,8 +397,8 @@ class vizualize:
         # area charts
         data, y_label = self._time_series(df, col1, col2)
         fig, ax = self._figure(10, 6)
-        ax.fill_between(data[col1], data[col2], color=LIGHT, alpha=0.4)
-        ax.plot(data[col1], data[col2], color=PRIMARY)
+        ax.fill_between(data[col1], data[col2], color=self.c["muted"], alpha=0.4)
+        ax.plot(data[col1], data[col2], color=self.c["primary"])
         ax.set_title(f"{y_label} vs {col1}", fontsize=16)
         ax.set_xlabel(col1, fontsize=12)
         ax.set_ylabel(y_label, fontsize=12)
@@ -366,7 +441,7 @@ class vizualize:
     def outlier_boxplots(self, df, col1):
         # boxplots
         fig, ax = self._figure()
-        sns.boxplot(x=self._numeric(df, col1), color=LIGHT, ax=ax)
+        sns.boxplot(x=self._numeric(df, col1), color=self.c["muted"], ax=ax)
         ax.set_title(f"Boxplot of {col1}", fontsize=16)
         ax.set_xlabel(col1, fontsize=12)
         return fig
@@ -375,9 +450,9 @@ class vizualize:
         # scatter plot with mean +/- 2 standard deviation thresholds
         values = self._numeric(df, col1)
         fig, ax = self._figure()
-        ax.scatter(values.index, values, color=PRIMARY, alpha=0.7, s=10)
-        ax.axhline(values.mean() + 2 * values.std(), color=ACCENT, linestyle="--", label="Upper Threshold")
-        ax.axhline(values.mean() - 2 * values.std(), color=ACCENT, linestyle="--", label="Lower Threshold")
+        ax.scatter(values.index, values, color=self.c["primary"], alpha=0.7, s=10)
+        ax.axhline(values.mean() + 2 * values.std(), color=self.c["accent"], linestyle="--", label="Upper Threshold")
+        ax.axhline(values.mean() - 2 * values.std(), color=self.c["accent"], linestyle="--", label="Lower Threshold")
         ax.set_title("Scatter Plot with Threshold", fontsize=16)
         ax.set_xlabel("Index", fontsize=12)
         ax.set_ylabel(col1, fontsize=12)
@@ -391,9 +466,9 @@ class vizualize:
             raise ValueError(f"Can't compute z-scores: {col1} has no variation")
         z_scores = ((col - col.mean()) / std).dropna()
         fig, ax = self._figure()
-        ax.hist(z_scores, bins=30, color=LIGHT, edgecolor="white")
-        ax.axvline(2, color=ACCENT, linestyle="--", label="Outlier Threshold")
-        ax.axvline(-2, color=ACCENT, linestyle="--")
+        ax.hist(z_scores, bins=30, color=self.c["muted"], edgecolor=self.c["background"])
+        ax.axvline(2, color=self.c["accent"], linestyle="--", label="Outlier Threshold")
+        ax.axvline(-2, color=self.c["accent"], linestyle="--")
         ax.set_title(f"Z-Score Histogram of {col1}", fontsize=16)
         ax.set_xlabel("Z-Score", fontsize=12)
         ax.set_ylabel("Frequency", fontsize=12)
@@ -409,9 +484,9 @@ class vizualize:
         lower_bound = Q1 - 1.5 * IQR
         upper_bound = Q3 + 1.5 * IQR
         fig, ax = self._figure()
-        ax.scatter(values.index, values, color=PRIMARY, alpha=0.7, s=10)
-        ax.axhline(upper_bound, color=ACCENT, linestyle="--", label="Upper Bound")
-        ax.axhline(lower_bound, color="#10B981", linestyle="--", label="Lower Bound")
+        ax.scatter(values.index, values, color=self.c["primary"], alpha=0.7, s=10)
+        ax.axhline(upper_bound, color=self.c["accent"], linestyle="--", label="Upper Bound")
+        ax.axhline(lower_bound, color=self.c["green"], linestyle="--", label="Lower Bound")
         ax.set_title("IQR Method for Outlier Detection", fontsize=16)
         ax.set_xlabel("Index", fontsize=12)
         ax.set_ylabel(col1, fontsize=12)
@@ -442,7 +517,7 @@ class vizualize:
             x="_x",
             y="_y",
             color="_status",
-            color_discrete_map={"Normal": LIGHT, "Outlier": ACCENT},
+            color_discrete_map={"Normal": self.c["muted"], "Outlier": self.c["accent"]},
             category_orders={"_status": ["Normal", "Outlier"]},
             labels={"_x": x_label, "_y": str(y_col), "_status": "Status"},
             title=f"{y_col} vs {x_label}",
