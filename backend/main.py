@@ -3,8 +3,7 @@ import io
 
 import streamlit as st
 import pandas as pd
-import numpy as np
-from modules.EDA import clean, summarize, descriptive_stats
+from modules.EDA import clean, descriptive_stats
 
 
 @st.cache_data(show_spinner="Reading CSV...")
@@ -17,6 +16,76 @@ def load_csv(file_bytes):
 def clean_data(df):
     # NaNImputer trains a model per column, so only ever run it once per dataset
     return clean(df.copy())
+
+
+# For each type in the Data Description tab: the descriptive_stats method that
+# computes it, and which result columns each metric option shows.
+STAT_TYPES = {
+    "Central Tendency": {
+        "func": "central_tendency",
+        "metrics": {"Mean": ["Mean"], "Median": ["Median"], "Mode": ["Mode"]},
+    },
+    "Variability": {
+        "func": "variability",
+        "metrics": {
+            name: [name]
+            for name in (
+                "Range",
+                "Variance",
+                "Standard Deviation",
+                "Inter Quartile Range",
+                "Mean Absolute Deviation",
+                "Coefficient of Variation",
+            )
+        },
+    },
+    "Data Distribution": {
+        "func": "distribution",
+        "metrics": {
+            "Skewness": ["Skewness"],
+            "Kurtosis": ["Kurtosis"],
+            "Positive/Negative Skewness": ["Positive/Negative Skewness"],
+            "Heavy/Light Tail": ["Heavy/Light Tail"],
+            "Quantiles": descriptive_stats.QUANTILE_COLUMNS,
+            "Deciles": descriptive_stats.DECILE_COLUMNS,
+        },
+    },
+    "Shape & Spread": {
+        "func": "shapeNspread",
+        "metrics": {
+            "Min/Max": ["min", "max"],
+            "Five-Number Summary": ["min", "25%", "50%", "75%", "max"],
+        },
+    },
+    "Multivariate Relationships": {
+        "func": "relationships_mvar",
+        "metrics": {
+            "Correlation Coefficient": ["Pearson", "Spearman", "Kendall"],
+            "Covariance": ["Covariance"],
+            "Crosstab": [],
+        },
+    },
+    "Frequency Analysis": {
+        "func": "freq_analysis",
+        "metrics": {
+            "Counts": ["Count"],
+            "Proportions": ["Proportion (%)"],
+            "Cumulative Frequency": ["Cumulative Count"],
+        },
+    },
+    "Dataset Description": {
+        "func": "dataset_desc",
+        "metrics": {
+            "Dimensions": [],
+            "Datatypes": ["Datatype"],
+            "Missing Values": ["Missing Values"],
+            "Unique Values": ["Unique Values"],
+            "Duplicate Values": ["Duplicate Values"],
+        },
+    },
+}
+# types whose results only cover numeric columns
+NUMERIC_ONLY_TYPES = {"Variability", "Data Distribution", "Shape & Spread"}
 
 
 class AutomatorApp:
@@ -62,7 +131,7 @@ class AutomatorApp:
         with tab1:
             self.data_description(self.cleaned_df, self.uncleaned_df)
 
-    def data_description(self, cleaned_df,unclean_df):
+    def data_description(self, cleaned_df, unclean_df):
 
         # adding modules for different stat metrics
         st.subheader("Data Description")
@@ -72,80 +141,22 @@ class AutomatorApp:
         # Selection panels
         with st.container(key="desc_stat_selection_panel", border=True):
             col1, col2 = st.columns(2)
-            ds_type_opt = col1.selectbox(
-                "Type",
-                (
-                    "Central Tendency",
-                    "Variability",
-                    "Data Distribution",
-                    "Shape & Spread",
-                    "Multivariate Relationships",
-                    "Frequency Analysis",
-                    "Dataset Description",
-                ),
-            )
-            dsm_options = []
-            if ds_type_opt == "Central Tendency":
-                dsm_options.append("All")
-                dsm_options.append("Mean")
-                dsm_options.append("Median")
-                dsm_options.append("Mode")
-            elif ds_type_opt == "Variability":
-                dsm_options.append("All")
-                dsm_options.append("Range")
-                dsm_options.append("Variance")
-                dsm_options.append("Standard Deviation")
-                dsm_options.append("Inter Quartile Range")
-                dsm_options.append("Mean Absolute Deviation")
-                dsm_options.append("Coefficient of Variance")
-            elif ds_type_opt == "Data Distribution":
-                dsm_options.append("All")
-                dsm_options.append("Skewness")
-                dsm_options.append("Kurtosis")
-                dsm_options.append("Positive/Negative Skewness")
-                dsm_options.append("Heavy/Light tailed")
-                dsm_options.append("Quantiles")
-                dsm_options.append("Deciles")
-            elif ds_type_opt == "Shape & Spread":
-                pass
-            elif ds_type_opt == "Multivariate Relationships":
-                dsm_options.append("All")
-                dsm_options.append("Correlation Coefficient")
-                dsm_options.append("Covariance")
-                dsm_options.append("Crosstab")
-            elif ds_type_opt == "Frequency Analysis":
-                dsm_options.append("All")
-                dsm_options.append("Counts")
-                dsm_options.append("Proportions")
-                dsm_options.append("Cumulative Frequency")
-            elif ds_type_opt == "Dataset Description":
-                dsm_options.append("All")
-                dsm_options.append("Dimensions")
-                dsm_options.append("Datatypes")
-                dsm_options.append("Missing Values")
-                dsm_options.append("Unique Values")
-                dsm_options.append("Duplicate Values")
-            else:
-                dsm_options.append("choose a type")
-
-            ds_metric = col1.selectbox("Metric", dsm_options)
+            ds_type_opt = col1.selectbox("Type", list(STAT_TYPES))
+            metrics = STAT_TYPES[ds_type_opt]["metrics"]
+            ds_metric = col1.selectbox("Metric", ["All", *metrics])
 
             dataset_choice = col2.segmented_control(
                 "Dataset", options=("Cleaned", "Uncleaned")
             )
+            source = {"Cleaned": cleaned_df, "Uncleaned": unclean_df}.get(dataset_choice)
 
             ds_cols_options = []
-            if ds_type_opt == "Shape & Spread":
-                pass
-            else:
-                if dataset_choice == "Cleaned" and cleaned_df is not None:
-                    ds_cols_options = cleaned_df.columns.tolist()
-                    ds_cols_options.insert(0, "All")
-
-                elif dataset_choice == "Uncleaned":
-                    ds_cols_options = unclean_df.columns.tolist()
-                    ds_cols_options.insert(0, "All")
-
+            if source is not None:
+                if ds_type_opt in NUMERIC_ONLY_TYPES:
+                    ds_cols_options = source.select_dtypes(include="number").columns.tolist()
+                else:
+                    ds_cols_options = source.columns.tolist()
+                ds_cols_options.insert(0, "All")
             ds_cols = col2.selectbox("Columns", ds_cols_options)
 
             ds_submit = st.button("Submit")
@@ -161,129 +172,87 @@ class AutomatorApp:
                 st.warning("The data hasn't been cleaned yet. Press 'Clean' first.")
                 return
 
-            st.write(ds_type_opt, ds_metric, dataset_choice, ds_cols)
+            df = source
+            column = ds_cols or "All"
+            # None = show every metric
+            metric_cols = None if ds_metric == "All" else metrics[ds_metric]
 
-            if dataset_choice == "Cleaned":
-                df = cleaned_df.copy()
-            else:
-                df = unclean_df.copy()
+            st.caption(f"{ds_type_opt} · {ds_metric} · {dataset_choice} data · {column}")
+            stat_func = getattr(d_stats, STAT_TYPES[ds_type_opt]["func"])
 
-            if ds_type_opt == "Central Tendency":
-                # Central tendency
-                ct = self.convert_dict_dtypes(d_stats.central_tendency(df))
-                st.write(f"{ds_type_opt} Metrics:")
-                ct_df = self.choosing_dd(ct, ds_cols, ds_metric)
-                st.dataframe(ct_df)
-
-            elif ds_type_opt == "Variability":
-                # variability metric
-                var = self.convert_dict_dtypes(d_stats.variability(df))
-                st.write(f"{ds_type_opt} Metrics:")
-                var_df = self.choosing_dd(var, ds_cols, ds_metric)
-                # print(var_df)
-                st.dataframe(var_df)
-
-            elif ds_type_opt == "Data Distribution":
-                # Distribution Metric
-                dist = self.convert_dict_dtypes(d_stats.distribution(df))
-                st.write("Distribution Metrics:")
-                dist_Data = pd.DataFrame(dist)
-                pre_processed_dist_Data = self.preprocess_dataframe(dist_Data)
-                # print(pre_processed_dist_Data)
-                st.dataframe(pre_processed_dist_Data)
-
-            elif ds_type_opt == "Shape & Spread":
-                # Shape and Spread
-                shapeNspread = self.convert_dict_dtypes(d_stats.shapeNspread(df))
-                st.write("Shape & Spread:")
-                sns_Data = pd.DataFrame(shapeNspread)
-                pre_processed_sns_Data = self.preprocess_dataframe(sns_Data)
-                # print(pre_processed_sns_Data)
-                st.dataframe(pre_processed_sns_Data)
-
-            elif ds_type_opt == "Multivariate Relationships":
-
-                # Multivariate Relationships Metric
-                rel = self.convert_dict_dtypes(d_stats.relationships_mvar(df))
-                st.write("Multivariate Relationships Metric:")
-                rel_Data = pd.DataFrame(rel)
-                pre_processed_rel_Data = self.preprocess_dataframe(rel_Data)
-                # print(pre_processed_rel_Data)
-                st.dataframe(pre_processed_rel_Data)
-
+            if ds_type_opt == "Multivariate Relationships":
+                self.show_relationships(stat_func(df), ds_metric, metric_cols, column)
             elif ds_type_opt == "Frequency Analysis":
-
-                # frequency analysis
-                freq_stats = self.convert_dict_dtypes(d_stats.freq_analysis(df))
-                st.write("Frequency Analysis Metrics:")
-                fs_Data = pd.DataFrame(freq_stats)
-                pre_processed_fs_Data = self.preprocess_dataframe(fs_Data)
-                # print(pre_processed_fs_Data)
-                st.dataframe(pre_processed_fs_Data)
-
+                self.show_frequencies(stat_func(df), metric_cols, column)
             elif ds_type_opt == "Dataset Description":
+                if ds_metric in ("All", "Dimensions"):
+                    st.dataframe(d_stats.dimensions(df), hide_index=True)
+                if ds_metric != "Dimensions":
+                    self.show_table(stat_func(df), metric_cols, column)
+            else:
+                self.show_table(stat_func(df), metric_cols, column)
 
-                # Describing the dataset
-                dataset_description = self.convert_dict_dtypes(d_stats.dataset_desc(df))
-                st.write("Dataset Description Metrics:")
-                dd_Data = pd.DataFrame(dataset_description)
-                pre_processed_dd_Data = self.preprocess_dataframe(dd_Data)
-                # print(pre_processed_dd_Data)
-                st.dataframe(pre_processed_dd_Data)
+    @staticmethod
+    def pick_metrics(table, metric_cols, keep=()):
+        # Keep the requested metric columns (plus any identifying columns)
+        if metric_cols is None:
+            return table
+        return table[[*keep, *(c for c in metric_cols if c in table.columns)]]
 
-    def choosing_dd(self, df, ds_cols, ds_metric):
-        tmp_Data = pd.DataFrame(df)
-        tmp_Data.columns = tmp_Data.columns.str.lower()
-        tmp_Data.index = tmp_Data.index.str.lower()
-        pre_processed_tmp_Data = self.preprocess_dataframe(tmp_Data)
-        # choosing what col
-        if ds_cols == "All" and ds_metric == "All":
-            ct_df = pre_processed_tmp_Data
-        elif ds_cols == "All" and ds_metric != "All":
-            ct_df = pre_processed_tmp_Data.loc[:, ds_metric.lower()]
-        elif ds_metric == "All" and ds_cols != "All":
-            ct_df = pre_processed_tmp_Data.loc[ds_cols.lower(), :]
-        else:
-            ct_df = pre_processed_tmp_Data.loc[[ds_cols.lower()], [ds_metric.lower()]]
-        return ct_df
+    def show_table(self, table, metric_cols, column):
+        # tables with one row per dataset column
+        if column != "All":
+            if column not in table.index:
+                st.info(f"No results for '{column}' (it may not be numeric).")
+                return
+            table = table.loc[[column]]
+        table = self.pick_metrics(table, metric_cols)
+        if table.empty:
+            st.info("No results for this selection.")
+            return
+        st.dataframe(table)
 
-    def convert_dict_dtypes(self, stats_dict):
-        """Convert all keys and values in the dictionary to strings."""
-        if isinstance(stats_dict, pd.DataFrame):
-            # Convert DataFrame to a JSON-compatible dictionary & call a recursive func to make it string
-            return self.convert_dict_dtypes(stats_dict.to_dict("dict"))
-            # Converting rows into list of dicts
-        elif isinstance(stats_dict, dict):
-            new_dict = {}
-            for key, value in stats_dict.items():
-                # Convert keys to strings if they are not already
-                new_key = str(key) if not isinstance(key, str) else key
+    def show_frequencies(self, table, metric_cols, column):
+        # one row per (column, value)
+        if column != "All":
+            table = table[table["Column"] == column]
+        table = self.pick_metrics(table, metric_cols, keep=("Column", "Value"))
+        if table.empty:
+            st.info("No values to count for this selection.")
+            return
+        st.dataframe(table, hide_index=True)
 
-                if isinstance(value, dict):
-                    # Recursively handle nested dictionaries
-                    new_dict[new_key] = self.convert_dict_dtypes(value)
-                elif isinstance(value, (tuple, list)):
-                    # Convert each element to string if it's a tuple or list
-                    new_dict[new_key] = [str(item) for item in value]
+    def show_relationships(self, result, ds_metric, metric_cols, column):
+        pairs, crosstabs = result["pairs"], result["crosstabs"]
+        if column != "All":
+            pairs = pairs[(pairs["Column 1"] == column) | (pairs["Column 2"] == column)]
+            crosstabs = {k: v for k, v in crosstabs.items() if column in k}
+
+        if ds_metric != "Crosstab":
+            if pairs.empty:
+                st.info("Correlation and covariance need at least two numeric columns.")
+            else:
+                st.dataframe(
+                    self.pick_metrics(pairs, metric_cols, keep=("Column 1", "Column 2")),
+                    hide_index=True,
+                )
+
+        if ds_metric in ("All", "Crosstab"):
+            if not crosstabs:
+                limit = descriptive_stats.CROSSTAB_MAX_CATEGORIES
+                if column != "All":
+                    st.info(
+                        f"No crosstabs for '{column}': crosstabs only use categorical "
+                        f"columns with 2-{limit} categories."
+                    )
                 else:
-                    # Convert the value to a string
-                    new_dict[new_key] = str(value)
-            return new_dict
-        else:
-            return str(stats_dict)  # Handle non-dict cases
-
-    def preprocess_dataframe(self, df):
-        # Ensure the dataframe is valid
-        if not isinstance(df, pd.DataFrame):
-            raise TypeError(f"Expected DataFrame, got {type(df).__name__}")
-
-        # Process each column
-        for col in df.columns:
-            # Check if the column contains lists
-            df[col] = df[col].apply(
-                lambda x: ", ".join(map(str, x)) if isinstance(x, list) else str(x)
-            )
-        return df
+                    st.info(
+                        "Crosstabs need at least two categorical columns with "
+                        f"2-{limit} categories each."
+                    )
+            for (col_a, col_b), table in crosstabs.items():
+                st.caption(f"Crosstab: {col_a} × {col_b}")
+                st.dataframe(table)
 
 
 if __name__ == "__main__":

@@ -5,132 +5,150 @@ import pandas as pd
 
 
 class descriptive_stats:
+    """Descriptive statistics for a DataFrame.
+
+    Every method returns DataFrames with real (numeric where possible) values:
+    one row per dataset column and one column per metric, except
+    freq_analysis (one row per column/value) and relationships_mvar
+    (one row per column pair, plus crosstabs).
+    """
+
     # |excess kurtosis| below this counts as normal-tailed (mesokurtic)
     KURTOSIS_TOLERANCE = 0.5
     # crosstabs are only built for categorical columns with at most this many categories
     CROSSTAB_MAX_CATEGORIES = 20
+
+    QUANTILE_COLUMNS = ["Q1 (25%)", "Q2 (50%)", "Q3 (75%)"]
+    DECILE_COLUMNS = [f"D{i} ({i}0%)" for i in range(1, 10)]
 
     def __init__(self):
         pass
 
     def central_tendency(self, df):
         # Measures of Central Tendency (per column): MEAN,MEDIAN,MODE
-        ct_stats = {"mean": {}, "median": {}, "mode": {}}
+        means, medians, modes = {}, {}, {}
         # 10% -> high cardinality threshold for mode
         mode_threshold = 0.1 * len(df)
         for col in df.columns:
-            # mean and median
+            # mean and median (NaN for non-numeric columns)
             if pd.api.types.is_numeric_dtype(df[col]):
-                ct_stats["mean"][col] = df[col].mean()
-                ct_stats["median"][col] = df[col].median()
+                means[col] = df[col].mean()
+                medians[col] = df[col].median()
             else:
-                ct_stats["mean"][col] = "Non-Numeric"
-                ct_stats["median"][col] = "Non-Numeric"
+                means[col] = float("nan")
+                medians[col] = float("nan")
 
             # mode
             if df[col].nunique() > mode_threshold:
-                ct_stats["mode"][col] = "No Mode - High Cardinality"
+                modes[col] = "No Mode - High Cardinality"
             elif pd.api.types.is_datetime64_any_dtype(df[col]):
-                ct_stats["mode"][
-                    col
-                ] = f"Earliest: {df[col].min()}, Latest: {df[col].max()}"
-            elif df[col].nunique() == len(df[col]):
-                ct_stats["mode"][col] = "No Mode - Unique Values"
+                modes[col] = f"Earliest: {df[col].min()}, Latest: {df[col].max()}"
             else:
-                ct_stats["mode"][col] = df[col].mode().tolist()
-        return ct_stats
+                modes[col] = ", ".join(map(str, df[col].mode().tolist()))
+
+        result = pd.DataFrame(
+            {
+                "Mean": pd.Series(means, dtype="float64"),
+                "Median": pd.Series(medians, dtype="float64"),
+                "Mode": pd.Series(modes, dtype="object"),
+            }
+        )
+        result.index.name = "Column"
+        return result
 
     def variability(self, df):
         # Measures of Variablility (Dispersion): Range,Variance,SD,IQR,MAD,CV
-        # Range
-        var_stats = {
-            "Range": {},
-            "Variance": {},
-            "Standard Deviation": {},
-            "Inter Quartile Range": {},
-            "Mean Absolute Deviation": {},
-            "Coefficient of Variance": {},
-        }
-        for i in df.select_dtypes(include="number").columns:
-            var_stats["Range"][i] = df[i].max() - df[i].min()  # range
-            var_stats["Variance"][i] = df[i].var()  # variance
-            var_stats["Standard Deviation"][i] = df[i].std()  # SD
-            var_stats["Inter Quartile Range"][i] = df[i].quantile(0.75) - df[
-                i
-            ].quantile(
-                0.25
-            )  # IQR
-            var_stats["Mean Absolute Deviation"][i] = abs(
-                df[i] - df[i].mean()
-            ).mean()  # MAD
-            var_stats["Coefficient of Variance"][i] = df[i].std() / df[i].mean()  # CV
-
-        return var_stats
+        num = df.select_dtypes(include="number")
+        mean = num.mean()
+        std = num.std()
+        result = pd.DataFrame(
+            {
+                "Range": num.max() - num.min(),
+                "Variance": num.var(),
+                "Standard Deviation": std,
+                "Inter Quartile Range": num.quantile(0.75) - num.quantile(0.25),
+                "Mean Absolute Deviation": (num - mean).abs().mean(),
+                # undefined when the mean is 0
+                "Coefficient of Variation": std / mean.where(mean != 0),
+            },
+            index=num.columns,
+        )
+        result.index.name = "Column"
+        return result
 
     def distribution(self, df):
-        # Measures of Distribution :
-        # Skewness & Kurtosis
-        distr_metric = {
-            "Skewness": {},
-            "Kurtosis": {},
-            "Positive/Negative Skewness": {},
-            "Heavy/Light Tail": {},
-            "Quantiles": {},
-            "Deciles": {},
-        }
-        for i in df.select_dtypes(include="number").columns:
-            if df[i].nunique() <= 1:
-                # pandas reports 0 for a constant column, but the shape is undefined
-                distr_metric["Skewness"][i] = float("nan")
-                distr_metric["Kurtosis"][i] = float("nan")
-            else:
-                distr_metric["Skewness"][i] = df[i].skew()
-                distr_metric["Kurtosis"][i] = df[i].kurtosis()
-            distr_metric["Quantiles"][i] = df[i].quantile([0.25, 0.5, 0.75]).tolist()
-            distr_metric["Deciles"][i] = (
-                df[i]
-                .quantile([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1])
-                .tolist()
-            )
+        # Measures of Distribution: Skewness, Kurtosis, their labels,
+        # Quantiles (Q1-Q3) and Deciles (D1-D9)
+        num = df.select_dtypes(include="number")
+        skew = num.skew()
+        kurt = num.kurtosis()
+        # pandas reports 0 for a constant column, but the shape is undefined
+        constant = num.nunique() <= 1
+        skew[constant] = float("nan")
+        kurt[constant] = float("nan")
 
-        # check for positively/negatively/zero skewed
-        for i, skew in distr_metric["Skewness"].items():
-            if pd.isna(skew):
-                # constant column or too few values
-                distr_metric["Positive/Negative Skewness"][i] = "Undefined"
-            elif skew > 0:
-                distr_metric["Positive/Negative Skewness"][i] = "Positive"
-            elif skew < 0:
-                distr_metric["Positive/Negative Skewness"][i] = "Negative"
-            else:
-                distr_metric["Positive/Negative Skewness"][i] = "Zero"
+        quantiles = num.quantile([0.25, 0.5, 0.75]).T
+        quantiles.columns = self.QUANTILE_COLUMNS
+        deciles = num.quantile([i / 10 for i in range(1, 10)]).T
+        deciles.columns = self.DECILE_COLUMNS
 
-        # Heavy/Light tails classification
+        result = pd.concat(
+            [
+                pd.DataFrame(
+                    {
+                        "Skewness": skew,
+                        "Kurtosis": kurt,
+                        "Positive/Negative Skewness": skew.map(self._skew_label),
+                        "Heavy/Light Tail": kurt.map(self._tail_label),
+                    },
+                    index=num.columns,
+                ),
+                quantiles,
+                deciles,
+            ],
+            axis=1,
+        )
+        result.index.name = "Column"
+        return result
+
+    @staticmethod
+    def _skew_label(skew):
+        if pd.isna(skew):
+            # constant column or too few values
+            return "Undefined"
+        if skew > 0:
+            return "Positive"
+        if skew < 0:
+            return "Negative"
+        return "Zero"
+
+    def _tail_label(self, kurt):
         # pandas' kurtosis() is *excess* kurtosis (Fisher): a normal distribution
         # scores 0, not 3. Values within the tolerance count as normal-tailed.
-        tol = self.KURTOSIS_TOLERANCE
-        for i, kurt in distr_metric["Kurtosis"].items():
-            if pd.isna(kurt):
-                distr_metric["Heavy/Light Tail"][i] = "Undefined"
-            elif kurt > tol:
-                distr_metric["Heavy/Light Tail"][i] = "Heavy Tailed (Leptokurtic)"
-            elif kurt < -tol:
-                distr_metric["Heavy/Light Tail"][i] = "Light Tailed (Platykurtic)"
-            else:
-                distr_metric["Heavy/Light Tail"][i] = "Normal Tailed (Mesokurtic)"
-
-        return distr_metric
+        if pd.isna(kurt):
+            return "Undefined"
+        if kurt > self.KURTOSIS_TOLERANCE:
+            return "Heavy Tailed (Leptokurtic)"
+        if kurt < -self.KURTOSIS_TOLERANCE:
+            return "Light Tailed (Platykurtic)"
+        return "Normal Tailed (Mesokurtic)"
 
     def shapeNspread(self, df):
         # Measures of shape & spread: Min/Max,5-numsum(min,q1,median,q3,max)
-        shapenspread = df.describe()
-        return shapenspread
+        result = df.describe().T
+        result.index.name = "Column"
+        return result
 
     def relationships_mvar(self, df):
-        # Measures of Relationship : Corr Coeff, CoV,CrossTab
-        # Correlation Coefficient (Pearson,Spearman,Kendall) & Covariance for numeric
-        # columns; Cross Tabulation for low-cardinality categorical columns only.
-        relationships = {"Correlation_coeff": {}, "Covariance": {}, "Crosstab": {}}
+        """Measures of Relationship: Corr Coeff, CoV, CrossTab.
+
+        Returns {"pairs": DataFrame, "crosstabs": {(col1, col2): DataFrame}}.
+        "pairs" has one row per pair of numeric columns, with the Pearson,
+        Spearman and Kendall correlation coefficients and the covariance.
+        Crosstabs are only built for low-cardinality categorical columns.
+        """
+        pair_columns = ["Column 1", "Column 2", "Pearson", "Spearman", "Kendall", "Covariance"]
+        rows = []
 
         # Compute each matrix once instead of once per column pair
         num = df.select_dtypes(include="number")
@@ -141,12 +159,17 @@ class descriptive_stats:
             cov = num.cov()
             # each unordered pair once: (a, b) but not also (b, a)
             for col1, col2 in combinations(num.columns, 2):
-                relationships["Correlation_coeff"][(col1, col2)] = {
-                    "Pearson": pearson.loc[col1, col2],
-                    "Spearman": spearman.loc[col1, col2],
-                    "Kendall": kendall.loc[col1, col2],
-                }
-                relationships["Covariance"][(col1, col2)] = cov.loc[col1, col2]
+                rows.append(
+                    [
+                        col1,
+                        col2,
+                        pearson.loc[col1, col2],
+                        spearman.loc[col1, col2],
+                        kendall.loc[col1, col2],
+                        cov.loc[col1, col2],
+                    ]
+                )
+        pairs = pd.DataFrame(rows, columns=pair_columns)
 
         # Crosstabs of continuous columns are as big as rows x rows, so only
         # categorical columns with a small number of categories are used
@@ -155,51 +178,58 @@ class descriptive_stats:
             for col in df.select_dtypes(exclude="number").columns
             if 1 < df[col].nunique() <= self.CROSSTAB_MAX_CATEGORIES
         ]
-        for col1, col2 in combinations(cat_cols, 2):
-            relationships["Crosstab"][(col1, col2)] = pd.crosstab(df[col1], df[col2])
-
-        return relationships
+        crosstabs = {
+            (col1, col2): pd.crosstab(df[col1], df[col2])
+            for col1, col2 in combinations(cat_cols, 2)
+        }
+        return {"pairs": pairs, "crosstabs": crosstabs}
 
     def freq_analysis(self, df):
-        # Frequency Analysis: Counts,Proportions/percentages,CF
-        freq_stats = {"Counts": {}, "proportions": {}, "cumulative_freq": {}}
+        """Frequency Analysis: Counts, Proportions/percentages, Cumulative Frequency.
 
-        # Counts: Frequency of each category/value data | hehe meoww! :3
-        # Proportions/percentages : The relative freq of categorical data
-        for col in df.select_dtypes(exclude="number").columns:
-            freq_stats["Counts"][col] = df[col].value_counts().to_dict()
-            freq_stats["proportions"][col] = (
-                df[col].value_counts(normalize=True) * 100
-            ).to_dict()
+        One row per (column, value). Numeric columns are ordered by value,
+        others by count (most frequent first). Missing values are not counted.
+        """
+        columns = ["Column", "Value", "Count", "Proportion (%)", "Cumulative Count"]
+        frames = []
+        for col in df.columns:
+            counts = df[col].value_counts()
+            if pd.api.types.is_numeric_dtype(df[col]):
+                counts = counts.sort_index()
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "Column": col,
+                        # values of different columns have different types,
+                        # so they are shown as text
+                        "Value": counts.index.astype(str),
+                        "Count": counts.to_numpy(),
+                        "Proportion (%)": (counts / counts.sum() * 100).to_numpy(),
+                        "Cumulative Count": counts.cumsum().to_numpy(),
+                    }
+                )
+            )
+        if not frames:
+            return pd.DataFrame(columns=columns)
+        return pd.concat(frames, ignore_index=True)
 
-        # Cumulative Frequency
-        for col in df.select_dtypes(include="number").columns:
-            sorted_data = df[col].value_counts().sort_index()
-            freq_stats["cumulative_freq"][col] = sorted_data.cumsum().to_dict()
-
-        return freq_stats
+    def dimensions(self, df):
+        return pd.DataFrame({"Rows": [df.shape[0]], "Columns": [df.shape[1]]})
 
     def dataset_desc(self, df):
-        ds_desc = {
-            "dimensions": {},
-            "datatypes": {},
-            "missing_values": {},
-            "unique_values": {},
-            "duplicate_values": {},
-        }
-        # Dimensions
-
-        ds_desc["dimensions"]["Rows"] = df.shape[0]
-        ds_desc["dimensions"]["Cols"] = df.shape[1]
-
-        # Datatypes, Missing Values,Unique Values & Duplicate Values
-        for col in df.columns:
-            ds_desc["datatypes"][col] = df[col].dtype
-            ds_desc["missing_values"][col] = df[col].isna().sum()
-            ds_desc["unique_values"][col] = df[col].nunique()
-            ds_desc["duplicate_values"][col] = df[col].duplicated().sum()
-
-        return ds_desc
+        # Datatypes, Missing Values, Unique Values & Duplicate Values per column
+        # (see dimensions() for the dataset's size)
+        result = pd.DataFrame(
+            {
+                "Datatype": df.dtypes.astype(str),
+                "Missing Values": df.isna().sum(),
+                "Unique Values": df.nunique(),
+                "Duplicate Values": df.apply(lambda col: col.duplicated().sum()),
+            },
+            index=df.columns,
+        )
+        result.index.name = "Column"
+        return result
 
 
 def summarize(df, output_format="html"):
