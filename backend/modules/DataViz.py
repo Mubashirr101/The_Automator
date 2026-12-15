@@ -42,6 +42,7 @@ THEMES = {
         "subtle": "#4B5563",  # tick labels
         "grid": "#E5E7EB",
         "missingno": (0.25, 0.25, 0.25),
+        "heat": "#4F46E5",  # top of the confusion-matrix scale (white text stays readable)
     },
     "dark": {
         "primary": "#818CF8",
@@ -54,6 +55,7 @@ THEMES = {
         "subtle": "#9CA3AF",
         "grid": "#2A2F3D",
         "missingno": (0.65, 0.70, 0.98),
+        "heat": "#4F46E5",
     },
 }
 
@@ -523,6 +525,100 @@ class vizualize:
             title=f"{y_col} vs {x_label}",
         )
         fig.update_traces(marker={"size": 6, "opacity": 0.8})
+        return fig
+
+    # ── Model evaluation charts (interactive) ──────────────────────────────
+    MAX_MATRIX_CLASSES = 20
+
+    def confusion_matrix(self, actual, predicted):
+        """Rows: actual class, columns: predicted class. Cells show the count
+        and the share of the actual class (so rare classes are readable)."""
+        actual = pd.Series(actual, dtype=object).astype(str).to_numpy()
+        predicted = pd.Series(predicted, dtype=object).astype(str).to_numpy()
+        top = pd.Series(actual).value_counts().index[: self.MAX_MATRIX_CLASSES].tolist()
+        table = pd.crosstab(pd.Series(actual, name="Actual"), pd.Series(predicted, name="Predicted"))
+        table = table.reindex(index=top, columns=top, fill_value=0)
+        share = table.div(table.sum(axis=1).replace(0, 1), axis=0)
+        text = [[f"{n:,}<br>{p:.0%}" for n, p in zip(r_n, r_p)] for r_n, r_p in zip(table.values, share.values)]
+        fig = px.imshow(
+            share,
+            color_continuous_scale=[[0, self.c["background"]], [1, self.c["heat"]]],
+            zmin=0,
+            zmax=1,
+            labels={"x": "Predicted", "y": "Actual", "color": "Share of actual"},
+            title="Confusion matrix" + (f" (top {len(top)} classes)" if len(top) < len(set(actual)) else ""),
+            aspect="auto",
+        )
+        fig.update_traces(text=text, texttemplate="%{text}", hovertemplate="Actual %{y}<br>Predicted %{x}<br>%{text}<extra></extra>")
+        fig.update_layout(coloraxis_showscale=False)
+        fig.update_xaxes(side="bottom", type="category")
+        fig.update_yaxes(type="category")
+        return fig
+
+    def roc_curve(self, actual_is_positive, scores, positive_label):
+        from sklearn.metrics import roc_auc_score, roc_curve
+
+        fpr, tpr, _ = roc_curve(actual_is_positive, scores)
+        auc = roc_auc_score(actual_is_positive, scores)
+        fig = px.area(
+            x=fpr,
+            y=tpr,
+            labels={"x": "False positive rate", "y": "True positive rate"},
+            title=f"ROC curve for {positive_label} (AUC {auc:.3f})",
+            color_discrete_sequence=[self.c["primary"]],
+        )
+        fig.add_shape(type="line", x0=0, y0=0, x1=1, y1=1, line={"dash": "dash", "color": self.c["subtle"]})
+        fig.update_yaxes(range=[0, 1.02])
+        fig.update_xaxes(range=[0, 1])
+        return fig
+
+    def predicted_vs_actual(self, actual, predicted):
+        data = self._sample(pd.DataFrame({"Actual": actual, "Predicted": predicted}).dropna(), self.MAX_POINTS)
+        fig = px.scatter(
+            data, x="Actual", y="Predicted", title="Predicted vs actual",
+            color_discrete_sequence=[self.c["primary"]], opacity=0.6,
+        )
+        low = float(min(data["Actual"].min(), data["Predicted"].min()))
+        high = float(max(data["Actual"].max(), data["Predicted"].max()))
+        fig.add_shape(type="line", x0=low, y0=low, x1=high, y1=high, line={"dash": "dash", "color": self.c["accent"]})
+        fig.update_traces(marker={"size": 6})
+        return fig
+
+    def residuals(self, actual, predicted):
+        errors = pd.Series(np.asarray(predicted, dtype=float) - np.asarray(actual, dtype=float), name="Error")
+        # a few huge errors would squash the rest into one bar: show the middle 99%
+        low, high = errors.quantile([0.005, 0.995])
+        if high > low:
+            errors = errors[errors.between(low, high)]
+        fig = px.histogram(
+            errors, x="Error", nbins=50, title="Prediction errors (predicted − actual, middle 99%)",
+            color_discrete_sequence=[self.c["primary"]],
+        )
+        fig.add_vline(x=0, line_dash="dash", line_color=self.c["accent"])
+        fig.update_layout(showlegend=False, yaxis_title="Rows", bargap=0.05)
+        return fig
+
+    def feature_importance(self, importance, top=15):
+        data = importance.head(top).iloc[::-1]
+        fig = px.bar(
+            data, x="Importance", y="Column", orientation="h", error_x="Spread",
+            title="Which columns matter most",
+            color_discrete_sequence=[self.c["primary"]],
+        )
+        fig.update_layout(yaxis_title=None, xaxis_title="Drop in score when the column is shuffled",
+                          height=max(300, 28 * len(data) + 120))
+        return fig
+
+    def class_probabilities(self, probabilities):
+        """Horizontal bars of a prediction's probability per class (a Series)."""
+        data = probabilities.sort_values(ascending=False).head(10).iloc[::-1]
+        fig = px.bar(
+            x=data.values, y=[str(i) for i in data.index], orientation="h",
+            labels={"x": "Probability", "y": "Class"},
+            color_discrete_sequence=[self.c["primary"]], text=[f"{v:.0%}" for v in data.values],
+        )
+        fig.update_layout(xaxis_range=[0, 1.05], height=max(200, 32 * len(data) + 80), margin={"t": 20})
+        fig.update_yaxes(type="category")
         return fig
 
     # geographic data vizualization #

@@ -20,7 +20,7 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 - 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
 - 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  
 - 🎯 **Outlier Detection**: 14 methods: per column (z-score, modified z-score, IQR, Grubbs, generalized ESD) and across columns (robust Mahalanobis, Isolation Forest, LOF, One-Class SVM, kNN, DBSCAN, k-means, Gaussian mixture, PCA). Interactive chart, outlier table, and downloads of the outlier rows or the data without them.  
-- 🤖 **Model Creation** *(planned)*: Build predictive models using integrated algorithms.  
+- 🤖 **Model Creation**: Pick a column to predict; classification or regression is detected automatically. Five models (logistic/ridge regression, k-nearest neighbours, decision tree, random forest, gradient boosting) are trained and compared against a baseline on held-back test rows. The best one is kept, optionally tuned with cross-validation. See its scores, a confusion matrix / ROC curve or predicted-vs-actual chart, which columns matter most, and whether it overfits. ID, free-text and near-empty columns, and columns that would give the answer away, are left out by default. Predict one row from a form or a whole CSV, and download the predictions or the trained model (joblib).  
 - 📡 **API Integration** *(planned)*: Support for live data sources.  
 
 ---
@@ -47,7 +47,10 @@ backend/
 │   ├── EDA.py         # cleaning + descriptive statistics
 │   ├── DataViz.py     # plotting functions
 │   ├── outlierdetector.py  # outlier detection methods
-│   └── ...            # scaling, encoding, training (in progress)
+│   ├── modeltrainer.py     # model creation: feature plan, training, comparison, prediction
+│   ├── scaling.py          # numeric features: fill gaps + standardise / normalise
+│   ├── lblenc.py           # text features: one-hot encoding; target label encoding
+│   └── regulator.py        # overfitting / underfitting check, hyperparameter tuning
 └── prototypes/        # early Flask prototype and exploration notebook (not used by the app)
 ```
 

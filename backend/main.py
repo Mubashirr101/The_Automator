@@ -3,7 +3,7 @@
 # Layout
 #   sidebar  : upload a CSV (or use the sample data), clean it, choose which
 #              version of the data (original / cleaned) the tabs analyse
-#   tabs     : Overview | Statistics | Visualize
+#   tabs     : Overview | Statistics | Visualize | Outliers | Model
 #
 # Streamlit reruns this script on every interaction, so the data lives in
 # st.session_state and the expensive steps (reading, cleaning, statistics,
@@ -20,6 +20,7 @@ import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.DataViz import vizualize
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
+from modules import modeltrainer
 
 
 # ── Configuration: statistics ────────────────────────────────────────────────
@@ -381,6 +382,12 @@ def detect_outliers(token, method, columns, params, _df):
         return "error", str(e) or type(e).__name__
 
 
+@st.cache_data(show_spinner="Looking at the columns...", max_entries=32)
+def feature_plan(token, target, _df):
+    """How each column would be used to predict the target, and the detected task."""
+    return modeltrainer.plan_features(_df, target), modeltrainer.detect_task(_df[target])
+
+
 def current_theme():
     # "light" or "dark": the theme the user's browser shows (Settings menu,
     # or their system setting by default)
@@ -491,7 +498,7 @@ def sidebar():
     """Upload / sample, cleaning and dataset choice. Returns True when data is loaded."""
     with st.sidebar:
         st.title(":material/precision_manufacturing: The Automator", anchor=False)
-        st.caption("Upload a CSV, clean it, and explore it with statistics and charts.")
+        st.caption("Upload a CSV, clean it, explore it, and train models on it.")
 
         csv_file = st.file_uploader("Upload a CSV file", type="csv")
 
@@ -618,15 +625,16 @@ def current_data():
 # ── Pages ────────────────────────────────────────────────────────────────────
 def landing_page():
     st.title("The Automator", anchor=False)
-    st.markdown("##### Upload a CSV and get descriptive statistics and charts in seconds, without writing code.")
+    st.markdown("##### Upload a CSV and get statistics, charts and predictive models in seconds, without writing code.")
     st.write("")
 
     steps = [
         (":material/upload_file:", "1. Upload", "Add a CSV file in the sidebar."),
         (":material/auto_fix_high:", "2. Clean", "Fill in missing values automatically with a machine-learning imputer."),
         (":material/insights:", "3. Explore", "Browse an overview, 7 kinds of statistics, 26 charts and 14 outlier detection methods."),
+        (":material/model_training:", "4. Predict", "Train and compare machine-learning models, then predict new rows."),
     ]
-    for col, (icon, title, text) in zip(st.columns(3), steps):
+    for col, (icon, title, text) in zip(st.columns(4), steps):
         with col.container(border=True):
             st.markdown(f"### {icon}")
             st.markdown(f"**{title}**")
@@ -969,15 +977,395 @@ def show_outlier_result(df, result, family):
                  label="Download data without outliers", container=d2)
 
 
+# ── Model tab ────────────────────────────────────────────────────────────────
+TASK_LABELS = {
+    "classification": "Classification",
+    "regression": "Regression",
+}
+DIAGNOSIS_STYLE = {
+    "good": (st.success, ":material/check_circle:"),
+    "overfit": (st.warning, ":material/warning:"),
+    "underfit": (st.warning, ":material/warning:"),
+    "no_signal": (st.error, ":material/error:"),
+}
+MODEL_RUN = "mdl_run"  # session key of the last training run
+
+
+def model_settings(df, token):
+    """The settings column. Returns the training config, or None until a target is chosen."""
+    target = st.selectbox(
+        "Column to predict",
+        df.columns.tolist(),
+        index=None,
+        key="mdl_target",
+        placeholder="Choose the target column",
+        help="The model learns to predict this column from the other columns.",
+    )
+    if target is None:
+        return None
+    plan, detected = feature_plan(token, target, df)
+
+    numeric_target = detected == "regression" or modeltrainer.as_number(df[target]).notna().mean() > 0.95
+    tasks = list(TASK_LABELS) if numeric_target else ["classification"]
+    task = st.radio(
+        "Problem type",
+        tasks,
+        index=tasks.index(detected),
+        format_func=TASK_LABELS.get,
+        key=f"mdl_task_{target}",
+        horizontal=True,
+        help="Classification predicts a category (e.g. yes / no, a species). "
+        "Regression predicts a number (e.g. a price). Picked automatically from the target's values.",
+    )
+    n_values = df[target].nunique()
+    st.caption(
+        f"Predicting which of {n_values:,} values {target} takes." if task == "classification"
+        else f"Predicting the value of {target}."
+    )
+
+    usable = plan.index.tolist()
+    features = st.multiselect(
+        "Feature columns",
+        usable,
+        default=plan.index[plan["Default"]].tolist(),
+        key=f"mdl_features_{target}",
+        placeholder="Choose the columns to learn from",
+        help="The columns the model learns from. ID columns, free text, near-empty columns and "
+        "columns that would give the answer away are left out by default.",
+    )
+    with st.expander("How columns are used"):
+        st.dataframe(plan[["Use"]].rename_axis("Column"), height=min(35 * len(plan) + 38, 320))
+
+    model_names = list(modeltrainer.MODELS[task])
+    models = st.multiselect(
+        "Models to compare",
+        model_names,
+        default=model_names,
+        key=f"mdl_models_{task}",
+        help="\n\n".join(f"**{name}**: {spec[2]}" for name, spec in modeltrainer.MODELS[task].items()),
+    )
+    test_pct = st.slider(
+        "Test rows",
+        10, 40, 20, 5,
+        format="%d%%",
+        key="mdl_test_size",
+        help="Share of rows held back to test the models on data they haven't seen.",
+    )
+    tune = st.toggle(
+        "Tune the best model",
+        key="mdl_tune",
+        help="Searches for better settings for the winning model (how deep its trees grow, "
+        "how strongly it's regularised...) with cross-validation. Slower.",
+    )
+    return {
+        "token": token,
+        "target": target,
+        "task": task,
+        "features": tuple(features),
+        "models": tuple(models),
+        "test_size": test_pct / 100,
+        "tune": tune,
+    }
+
+
+def run_training(df, config):
+    with st.status("Training models...", expanded=True) as status:
+        bar = st.progress(0.0)
+
+        def progress(fraction, message):
+            bar.progress(min(fraction, 1.0))
+            status.update(label=message)
+
+        try:
+            result = modeltrainer.train(
+                df, config["target"], list(config["features"]), config["task"], list(config["models"]),
+                test_size=config["test_size"], tune=config["tune"], progress=progress,
+            )
+        except modeltrainer.TrainingError as e:
+            status.update(label="Couldn't train", state="error")
+            st.session_state.pop(MODEL_RUN, None)
+            return f"Couldn't train: {e}"
+        status.update(label=f"Trained in {result.seconds:.1f} s", state="complete", expanded=False)
+    previous = st.session_state.get(MODEL_RUN)
+    run_id = previous["id"] + 1 if previous else 1
+    st.session_state[MODEL_RUN] = {"id": run_id, "config": config, "result": result}
+    return None
+
+
+def model_tab(df, token):
+    left, right = st.columns([1, 2.6], gap="large")
+    with left:
+        config = model_settings(df, token)
+        ready = config is not None and config["features"] and config["models"]
+        train_clicked = st.button(
+            "Train models",
+            type="primary",
+            icon=":material/model_training:",
+            disabled=not ready,
+            width="stretch",
+        )
+        if config is not None and not config["features"]:
+            st.caption("Choose at least one feature column.")
+        elif config is not None and not config["models"]:
+            st.caption("Choose at least one model.")
+
+    with right:
+        error = run_training(df, config) if train_clicked else None
+        if error:
+            st.error(error, icon=":material/error:")
+            return
+        run = st.session_state.get(MODEL_RUN)
+        if run is None:
+            model_intro(config)
+            return
+        if run["config"]["token"] != token:
+            st.info(
+                f"This model was trained on the {run['config']['token'][1].lower()} data. "
+                "Train again to use the data shown now.",
+                icon=":material/info:",
+            )
+        elif config is not None and config != run["config"]:
+            st.info("The settings have changed since this model was trained. "
+                    "Click **Train models** to update it.", icon=":material/info:")
+        # keyed, so the open tab survives reruns (e.g. clicking Predict)
+        results, predict = st.tabs(
+            [":material/leaderboard: Results", ":material/online_prediction: Predict"],
+            key="mdl_view", on_change="rerun",
+        )
+        if results.open is not False:
+            with results:
+                show_model_results(run["result"])
+        if predict.open is not False:
+            with predict:
+                prediction_panel(run["result"], run["id"])
+
+
+def model_intro(config):
+    if config is None:
+        st.info("Choose the column you want to predict to get started.", icon=":material/arrow_back:")
+    st.markdown(
+        "**How it works**\n\n"
+        "1. Pick the column to predict and the columns to learn from.\n"
+        "2. Several models are trained on most of the rows, and tested on the rest, "
+        "which they haven't seen.\n"
+        "3. The best one is kept: see how accurate it is, which columns matter most, and whether "
+        "it overfits.\n"
+        "4. Use it to predict new rows, one at a time or a whole CSV, or download it."
+    )
+
+
+def model_metric(column, name, value, baseline, task):
+    lower_is_better = name in modeltrainer.LOWER_IS_BETTER
+    shown = "–" if not np.isfinite(value) else (f"{value:,.4g}" if lower_is_better else f"{value:.3f}")
+    delta = None
+    if np.isfinite(value) and np.isfinite(baseline):
+        diff = value - baseline
+        delta = f"{diff:+,.4g}" if lower_is_better else f"{diff:+.3f}"
+    column.metric(
+        name, shown, delta=delta, delta_color="inverse" if lower_is_better else "normal",
+        help=modeltrainer.METRICS[task][name], border=True,
+    )
+
+
+def show_model_results(result):
+    task, main = result.task, result.main_metric
+    show, icon = DIAGNOSIS_STYLE[result.diagnosis.status]
+    show(
+        f"**{result.model_name}{' (tuned)' if result.tuned_params else ''}** is the best model: "
+        f"{main} {result.test_score:.3f} on {result.n_test:,} test rows "
+        f"(baseline {result.baseline[main]:.3f}).\n\n"
+        f"**{result.diagnosis.title}.** {result.diagnosis.advice}",
+        icon=icon,
+    )
+
+    names = list(modeltrainer.METRICS[task])
+    for column, name in zip(st.columns(len(names)), names):
+        model_metric(column, name, result.metrics[name], result.baseline[name], task)
+    st.caption("Scores on the test rows. The small figures show the difference from the baseline "
+               "(green is better).")
+
+    details = [f"Trained on {result.n_train:,} rows, tested on {result.n_test:,}."]
+    if result.compared_on < result.n_train:
+        details.append(f"Models were compared on a sample of {result.compared_on:,} training rows; "
+                       f"the best was then trained on all of them.")
+    if result.n_dropped:
+        details.append(f"{result.n_dropped:,} rows with no {result.target} value were left out.")
+    st.caption(" ".join(details))
+    for note in result.notes:
+        st.caption(note)
+    if result.tuned_params:
+        st.caption("Tuned settings: " + ", ".join(
+            f"{k.removeprefix('model__')} = {v:.4g}" if isinstance(v, float) else f"{k.removeprefix('model__')} = {v}"
+            for k, v in result.tuned_params.items()))
+
+    st.markdown("**Model comparison**")
+    board = result.leaderboard
+    st.dataframe(
+        rounded(board, 3),
+        hide_index=True,
+        column_config={
+            main: st.column_config.ProgressColumn(main, format="%.3f", min_value=0, max_value=1),
+            "Training time (s)": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+    st.caption(f"Scores on the test rows, best first. A big gap between {main} on the test and the "
+               "training rows means the model overfits.")
+
+    viz = vizualize(current_theme())
+    frame = result.test_frame
+    c1, c2 = st.columns(2)
+    if task == "classification":
+        c1.plotly_chart(viz.confusion_matrix(frame["Actual"], frame["Predicted"]), key="model_chart_cm")
+        if len(result.classes) == 2:
+            positive = result.classes[1]
+            actual_positive = frame["Actual"].astype(str).to_numpy() == str(positive)
+            if 0 < actual_positive.sum() < len(actual_positive):
+                c2.plotly_chart(viz.roc_curve(actual_positive, result.test_proba[:, 1], positive), key="model_chart_roc")
+        else:
+            with c2:
+                st.markdown("**Scores per class**")
+                st.dataframe(
+                    modeltrainer.per_class_scores(result),
+                    hide_index=True,
+                    column_config={
+                        name: st.column_config.NumberColumn(name, format="%.2f")
+                        for name in ("Precision", "Recall", "F1")
+                    },
+                )
+                st.caption("Precision: of the rows predicted as a class, the share that are. "
+                           "Recall: of the rows in a class, the share found.")
+    else:
+        c1.plotly_chart(viz.predicted_vs_actual(frame["Actual"], frame["Predicted"]), key="model_chart_pva")
+        c2.plotly_chart(viz.residuals(frame["Actual"], frame["Predicted"]), key="model_chart_res")
+    st.plotly_chart(viz.feature_importance(result.importance), key="model_chart_imp")
+    st.caption("Importance: how much the test score drops when a column's values are shuffled. "
+               "Near zero means the model barely uses the column.")
+
+    d1, d2 = st.columns(2)
+    download_csv(frame, "test_predictions", key="dl_test_predictions", index=False,
+                 label="Download test predictions", container=d1)
+    d2.download_button(
+        "Download model",
+        lambda: model_bytes(result),
+        file_name=f"model_{safe_name(result.target)}.joblib",
+        mime="application/octet-stream",
+        icon=":material/download:",
+        key="dl_model",
+        help="A scikit-learn pipeline saved with joblib (preprocessing + model). Load it with "
+        "joblib.load() in Python with this app's backend folder on the path, then call "
+        ".predict() on a DataFrame with the feature columns.",
+    )
+
+
+def safe_name(name):
+    return "".join(ch if ch.isalnum() else "_" for ch in str(name)).strip("_") or "target"
+
+
+def model_bytes(result):
+    import joblib
+
+    buffer = io.BytesIO()
+    joblib.dump(
+        {"pipeline": result.pipeline, "features": list(result.plan.index), "target": result.target,
+         "task": result.task, "classes": result.classes},
+        buffer,
+    )
+    return buffer.getvalue()
+
+
+def prediction_panel(result, run_id):
+    st.markdown("**Predict one row**")
+    st.caption("Fill in the feature values. They start at the most typical value of each column.")
+    data = st.session_state.raw_df if st.session_state.cleaned_df is None else st.session_state.cleaned_df
+    with st.form(f"mdl_form_{run_id}", border=True):
+        values = {}
+        columns = st.columns(3)
+        for i, (col, kind) in enumerate(result.plan["Kind"].items()):
+            source = data[col] if col in data.columns else pd.Series(dtype=object)
+            key = f"mdl_in_{run_id}_{i}"
+            with columns[i % 3]:
+                values[col] = feature_input(col, kind, source, key)
+        submitted = st.form_submit_button("Predict", type="primary", icon=":material/online_prediction:")
+    if submitted:
+        # kept, so the answer stays on screen when something else reruns the page
+        st.session_state.mdl_last_prediction = (run_id, modeltrainer.predict(result, pd.DataFrame([values])))
+    last = st.session_state.get("mdl_last_prediction")
+    if last is not None and last[0] == run_id:
+        out = last[1]
+        prediction = out["Prediction"].iloc[0]
+        if result.task == "regression":
+            st.metric(f"Predicted {result.target}", f"{prediction:,.4g}", border=True)
+        else:
+            st.metric(f"Predicted {result.target}", str(prediction),
+                      help="The class with the highest probability.", border=True)
+            probabilities = out.iloc[0][[f"P({c})" for c in result.classes]]
+            probabilities.index = [str(c) for c in result.classes]
+            st.plotly_chart(vizualize(current_theme()).class_probabilities(probabilities.astype(float)),
+                            key="model_chart_proba")
+
+    st.markdown("**Predict a file**")
+    upload = st.file_uploader(
+        "CSV with the feature columns", type="csv", key=f"predict_upload_{run_id}",
+        help="Rows to predict, with the same column names as the training data. "
+        "Other columns are kept as they are.",
+    )
+    if upload is None:
+        return
+    try:
+        new = load_csv(upload.getvalue())
+    except Exception as e:
+        st.error(f"Couldn't read this file as a CSV: {e}", icon=":material/error:")
+        return
+    missing = modeltrainer.missing_columns(result, new)
+    if len(missing) == len(result.plan):
+        st.error("None of the feature columns are in this file.", icon=":material/error:")
+        return
+    if missing:
+        st.warning(f"Missing columns, treated as empty: {', '.join(map(str, missing))}. "
+                   "Predictions will be less accurate.", icon=":material/warning:")
+    predictions = modeltrainer.predict(result, new)
+    name = unused_name(f"Predicted {result.target}", new.columns)
+    out = new.copy()
+    out.insert(0, name, predictions["Prediction"].to_numpy())
+    if result.task == "classification":
+        out.insert(1, unused_name("Confidence", out.columns), predictions["Confidence"].round(4).to_numpy())
+    st.caption(f"{len(out):,} rows predicted." + (f" First {PREVIEW_ROWS:,} shown." if len(out) > PREVIEW_ROWS else ""))
+    st.dataframe(out.head(PREVIEW_ROWS), hide_index=True)
+    download_csv(out, f"predictions_{safe_name(result.target)}", key="dl_file_predictions", index=False,
+                 label="Download predictions")
+
+
+def feature_input(col, kind, source, key):
+    label = str(col)
+    if kind == "number":
+        numbers = modeltrainer.as_number(source).dropna()
+        default = float(numbers.median()) if len(numbers) else 0.0
+        whole = len(numbers) and bool(np.all(np.mod(numbers.head(1000), 1) == 0))
+        if whole:
+            return st.number_input(label, value=int(round(default)), step=1, key=key)
+        return st.number_input(label, value=default, format="%.4g", key=key)
+    if kind == "date":
+        dates = modeltrainer.to_dates(source).dropna()
+        default = dates.sort_values().iloc[len(dates) // 2].date() if len(dates) else None
+        value = st.date_input(label, value=default, key=key)
+        return pd.Timestamp(value) if value is not None else None
+    counts = source.dropna().value_counts()
+    options = counts.index[:200].tolist()
+    if not options:
+        return st.text_input(label, key=key)
+    return st.selectbox(label, options, index=0, key=key)
+
+
 TABS = {
     ":material/table_view: Overview": overview_tab,
     ":material/functions: Statistics": statistics_tab,
     ":material/bar_chart: Visualize": visualize_tab,
     ":material/scatter_plot: Outliers": outliers_tab,
+    ":material/model_training: Model": model_tab,
 }
 # keys of the widgets whose choices are kept (download buttons excluded:
 # buttons have no state)
-WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_")
+WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_")
 
 
 def keep_widget_state():
