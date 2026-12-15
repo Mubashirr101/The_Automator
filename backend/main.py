@@ -1936,6 +1936,13 @@ def model_settings(df, token):
         help="The model learns to predict this column from the other columns.",
     )
     if target is None:
+        suggestions = target_suggestions(token, df)
+        if suggestions:
+            st.caption("Suggested:")
+            with st.container(horizontal=True, gap="small"):
+                for col, reason in suggestions:
+                    st.button(str(col), key=f"suggest_target_{col}", help=f"{col}: {reason}.",
+                              on_click=st.session_state.__setitem__, args=("mdl_target", col))
         return None
     plan, detected = feature_plan(token, target, df)
 
@@ -1991,6 +1998,13 @@ def model_settings(df, token):
         help="Searches for better settings for the winning model (how deep its trees grow, "
         "how strongly it's regularised...) with cross-validation. Slower.",
     )
+    balance = task == "classification" and st.toggle(
+        "Balance the classes",
+        key=f"mdl_balance_{target}",
+        help="Gives rare values of the target more weight while learning, so the model doesn't just "
+        "predict the common ones. Useful when one class is much rarer (e.g. fraud, churn). "
+        "k-nearest neighbours can't be weighted.",
+    )
     return {
         "token": token,
         "target": target,
@@ -1999,7 +2013,42 @@ def model_settings(df, token):
         "models": tuple(models),
         "test_size": test_pct / 100,
         "tune": tune,
+        "balance": bool(balance),
     }
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def target_suggestions(token, _df):
+    return modeltrainer.suggest_targets(_df)
+
+
+def auto_setup(df, token):
+    """The Auto button: choose the target (if none is chosen) and every
+    setting from the data, then train (see model_tab)."""
+    target = st.session_state.get("mdl_target")
+    picked = None
+    if target is None:
+        suggestions = target_suggestions(token, df)
+        if not suggestions:
+            st.session_state.mdl_auto_error = (
+                "No column looks like something to predict: every column is an ID, a date, free text, "
+                "mostly empty, or has a single value.")
+            return
+        target, reason = suggestions[0]
+        picked = f"**{target}** to predict ({reason}). Choose another in **Column to predict** if you meant another one."
+        st.session_state.mdl_target = target
+    plan, _ = feature_plan(token, target, df)
+    auto = modeltrainer.auto_settings(df, target, plan)
+    task = auto["task"]
+    st.session_state[f"mdl_task_{target}"] = task
+    st.session_state[f"mdl_features_{target}"] = auto["features"]
+    st.session_state[f"mdl_models_{task}"] = auto["models"]
+    st.session_state.mdl_test_size = round(auto["test_size"] * 100)
+    st.session_state.mdl_tune = auto["tune"]
+    if task == "classification":
+        st.session_state[f"mdl_balance_{target}"] = auto["balance"]
+    st.session_state.mdl_auto = {"target": target, "reasons": ([picked] if picked else []) + auto["reasons"]}
+    st.session_state.mdl_auto_train = True
 
 
 def run_training(df, config):
@@ -2014,6 +2063,7 @@ def run_training(df, config):
             result = modeltrainer.train(
                 df, config["target"], list(config["features"]), config["task"], list(config["models"]),
                 test_size=config["test_size"], tune=config["tune"], progress=progress,
+                balance=config.get("balance", False),
             )
         except modeltrainer.TrainingError as e:
             status.update(label="Couldn't train", state="error")
@@ -2022,28 +2072,42 @@ def run_training(df, config):
         status.update(label=f"Trained in {result.seconds:.1f} s", state="complete", expanded=False)
     previous = st.session_state.get(MODEL_RUN)
     run_id = previous["id"] + 1 if previous else 1
-    st.session_state[MODEL_RUN] = {"id": run_id, "config": config, "result": result}
+    st.session_state[MODEL_RUN] = {"id": run_id, "config": config, "result": result,
+                                   "auto": st.session_state.pop("mdl_auto", None)}
     return None
 
 
 def model_tab(df, token):
     left, right = split("model")
     with left:
+        with st.container(border=True):
+            st.button("Auto: choose and train", type="primary", icon=":material/auto_awesome:", width="stretch",
+                      on_click=auto_setup, args=(df, token), key="auto_model_button")
+            st.caption("Picks the column to predict (if you haven't), the columns to learn from, the models "
+                       "and how to test them for this data, then trains them and keeps the best. You can "
+                       "change any setting afterwards.")
         config = model_settings(df, token)
         ready = config is not None and config["features"] and config["models"]
         train_clicked = st.button(
             "Train models",
-            type="primary",
             icon=":material/model_training:",
             disabled=not ready,
             width="stretch",
         )
+        auto_clicked = st.session_state.pop("mdl_auto_train", False)
+        if not auto_clicked:
+            st.session_state.pop("mdl_auto", None)  # only kept for the run it explains
+        train_clicked = (train_clicked or auto_clicked) and ready
         if config is not None and not config["features"]:
             st.caption("Choose at least one feature column.")
         elif config is not None and not config["models"]:
             st.caption("Choose at least one model.")
 
     with right:
+        auto_error = st.session_state.pop("mdl_auto_error", None)
+        if auto_error:
+            st.error(auto_error, icon=":material/error:")
+            return
         error = run_training(df, config) if train_clicked else None
         if error:
             st.error(error, icon=":material/error:")
@@ -2061,6 +2125,9 @@ def model_tab(df, token):
         elif config is not None and config != run["config"]:
             st.info("The settings have changed since this model was trained. "
                     "Click **Train models** to update it.", icon=":material/info:")
+        if run.get("auto"):
+            with st.expander("Why these settings", icon=":material/auto_awesome:", expanded=bool(train_clicked)):
+                st.markdown("Auto chose:\n\n" + "\n".join(f"- {line}" for line in run["auto"]["reasons"]))
         # keyed, so the open tab survives reruns (e.g. clicking Predict)
         results, predict = st.tabs(
             [":material/leaderboard: Results", ":material/online_prediction: Predict"],
@@ -2079,7 +2146,8 @@ def model_intro(config):
         st.info("Choose the column you want to predict to get started.", icon=":material/arrow_back:")
     st.markdown(
         "**How it works**\n\n"
-        "1. Pick the column to predict and the columns to learn from.\n"
+        "1. Pick the column to predict and the columns to learn from, or click **Auto** to have "
+        "them, and the other settings, chosen for you.\n"
         "2. Several models are trained on most of the rows, and tested on the rest, "
         "which they haven't seen.\n"
         "3. The best one is kept: see how accurate it is, which columns matter most, and whether "

@@ -9,6 +9,8 @@
 #
 # Every model is a scikit-learn Pipeline (preprocessing + model), so the
 # preprocessing learned on the training rows is reused as-is on new data.
+import math
+import re
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -310,9 +312,12 @@ def prepare_features(df, plan):
     return pd.DataFrame(columns, index=df.index)
 
 
-def build_pipeline(model_name, task, plan, n_rows=0):
+def build_pipeline(model_name, task, plan, n_rows=0, balance=False):
     make, scaled, _ = MODELS[task][model_name]
     model = make()
+    if balance and "class_weight" in model.get_params():
+        # rare classes count as much as common ones while learning
+        model.set_params(class_weight="balanced")
     if n_rows and "n_neighbors" in model.get_params():
         # tiny data: there may be fewer training rows than neighbours
         model.set_params(n_neighbors=max(1, min(model.n_neighbors, int(n_rows * 0.6))))
@@ -420,8 +425,11 @@ def _sample(n, size):
     return np.sort(np.random.default_rng(0).choice(n, size, replace=False))
 
 
-def train(df, target, features, task, model_names, test_size=0.2, tune=False, progress=None):
+def train(df, target, features, task, model_names, test_size=0.2, tune=False, progress=None, balance=False):
     """Train the chosen models, compare them on held-back test rows, and keep the best.
+
+    balance: weight the classes so rare ones count as much as common ones
+    (classification; k-nearest neighbours can't be weighted).
 
     progress(fraction, message) is called as the work goes on.
     """
@@ -431,6 +439,7 @@ def train(df, target, features, task, model_names, test_size=0.2, tune=False, pr
         raise TrainingError("choose at least one feature column.")
     if not model_names:
         raise TrainingError("choose at least one model.")
+    balance = balance and task == "classification"
     plan = plan_features(df, target).loc[list(features)]
     # columns that would be skipped by default but were picked anyway
     for col in plan.index[plan["Kind"] == "skip"]:
@@ -495,7 +504,7 @@ def train(df, target, features, task, model_names, test_size=0.2, tune=False, pr
     steps = len(model_names) + 2 + int(tune) + int(len(pick) < len(X_train))
     for i, name in enumerate(model_names):
         report(i / steps, f"Training {name} ({i + 1} of {len(model_names)})...")
-        pipeline = build_pipeline(name, task, plan, len(X_cmp))
+        pipeline = build_pipeline(name, task, plan, len(X_cmp), balance)
         t0 = time.perf_counter()
         try:
             pipeline.fit(X_cmp, y_cmp)
@@ -537,7 +546,7 @@ def train(df, target, features, task, model_names, test_size=0.2, tune=False, pr
     if tune:
         report(step / steps, f"Tuning {best}...")
         step += 1
-        candidate = build_pipeline(best, task, plan, min(len(X_train), regulator.TUNE_MAX_ROWS))
+        candidate = build_pipeline(best, task, plan, min(len(X_train), regulator.TUNE_MAX_ROWS), balance)
         if "model__n_jobs" in candidate.get_params():
             candidate.set_params(model__n_jobs=1)  # the search itself runs in parallel
         folds = regulator.TUNE_FOLDS
@@ -549,12 +558,12 @@ def train(df, target, features, task, model_names, test_size=0.2, tune=False, pr
         if not tuned_params:
             notes.append(f"Tuning didn't find settings that beat {best}'s defaults, so the defaults are kept.")
         else:
-            final = build_pipeline(best, task, plan, len(X_train)).set_params(**tuned_params)
+            final = build_pipeline(best, task, plan, len(X_train), balance).set_params(**tuned_params)
             final.fit(X_train, y_train)
     if len(pick) < len(X_train) and final is fitted[best]:
         report(step / steps, f"Training {best} on all {len(X_train):,} training rows...")
         step += 1
-        final = build_pipeline(best, task, plan, len(X_train))
+        final = build_pipeline(best, task, plan, len(X_train), balance)
         final.fit(X_train, y_train)
         retrained = True
 
@@ -620,6 +629,151 @@ def train(df, target, features, task, model_names, test_size=0.2, tune=False, pr
         seconds=time.perf_counter() - started,
         notes=notes,
     )
+
+
+# ── Automatic settings ───────────────────────────────────────────────────────
+# words in a column's name that suggest it's the thing to predict: strong ones
+# are almost always outcomes; weak ones (a passenger's class, a rating) often
+# are, but are also used as inputs
+TARGET_WORDS = {
+    "target", "label", "outcome", "result", "y", "survived", "churn", "churned", "default", "fraud",
+    "price", "sales", "revenue", "profit", "salary", "income", "species", "diagnosis", "response",
+    "converted", "purchased", "approved", "attrition", "sentiment", "won", "clicked", "readmitted",
+}
+WEAK_TARGET_WORDS = {
+    "class", "score", "rating", "grade", "quality", "status", "cost", "amount", "total", "demand", "risk",
+}
+AUTO_TUNE_MAX_ROWS = 50_000  # above this, auto mode doesn't tune (it would take minutes)
+AUTO_KNN_MAX_ROWS = 50_000  # k-nearest neighbours is slow to predict and rarely best on big data...
+AUTO_KNN_MAX_FEATURES = 30  # ...or with many columns, where "nearest" means little
+AUTO_BALANCE_RATIO = 0.25  # balance the classes when the rarest is under a quarter of the commonest
+
+
+def _name_words(name):
+    return set(re.split(r"[^a-z0-9]+", str(name).lower())) - {""}
+
+
+def suggest_targets(df, limit=3):
+    """Columns that look like something to predict, best first: a list of
+    (column, reason). Skips IDs, dates, free text and near-empty columns;
+    favours names like "price" or "churn", and the last column."""
+    found = []
+    last = df.columns[-1] if len(df.columns) else None
+    for position, col in enumerate(df.columns):
+        s = df[col]
+        known = s.dropna()
+        if len(known) < MIN_ROWS or known.nunique() < 2 or s.isna().mean() > 0.5:
+            continue
+        if looks_like_id(s, col) or pd.api.types.is_datetime64_any_dtype(s):
+            continue
+        if not pd.api.types.is_numeric_dtype(s) and looks_like_dates(s):
+            continue
+        task = detect_task(s)
+        n_unique = int(known.nunique())
+        if task == "classification":
+            if n_unique > MAX_CLASSES:
+                continue  # free text or an ID-like code
+            if known.value_counts(normalize=True).iloc[0] > 0.98:
+                continue  # almost always the same value
+            what = "yes / no" if n_unique == 2 else f"{n_unique} categories"
+            points = 1.5 if n_unique <= 10 else 1.0
+        else:
+            what = "a number"
+            points = 1.5
+        reasons = []
+        words = _name_words(col)
+        if words & TARGET_WORDS:
+            points += 1.5 if words == {"y"} else 3  # "y" is also a coordinate or a size
+            reasons.append("named like an outcome")
+        elif words & WEAK_TARGET_WORDS:
+            points += 2
+            reasons.append("named like an outcome")
+        if col == last:
+            points += 1
+            reasons.append("the last column")
+        elif position == 0:
+            points += 0.5
+            reasons.append("the first column")
+        points -= s.isna().mean()
+        # ties go to the later column: outcomes usually come after the inputs
+        found.append((points, position, col, ", ".join([what] + reasons)))
+    found.sort(reverse=True)
+    return [(col, reason) for _, _, col, reason in found[:limit]]
+
+
+SKIP_REASONS = {
+    "mostly empty": "mostly empty", "only one value": "a single value", "an ID": "an ID",
+    "too many different values": "free text", "give the answer away": "gives the answer away",
+}
+
+
+def _skip_reason(use):
+    return next((short for key, short in SKIP_REASONS.items() if key in use), "not usable")
+
+
+def auto_settings(df, target, plan=None):
+    """The settings auto mode trains with, and why: a dict with task,
+    features, models, test_size, tune, balance and reasons (plain-English
+    lines, one per choice)."""
+    if plan is None:
+        plan = plan_features(df, target)
+    task = detect_task(df[target])
+    features = plan.index[plan["Default"]].tolist()
+    n_rows = int(df[target].notna().sum())
+    reasons = []
+
+    if task == "classification":
+        counts = df[target].value_counts()
+        reasons.append(f"**Classification**: {target} has {len(counts):,} different values, so the model "
+                       "predicts which one a row has.")
+    else:
+        reasons.append(f"**Regression**: {target} holds numbers with many different values, so the model "
+                       "predicts a number.")
+
+    skipped = plan.index[~plan["Default"]].tolist()
+    line = f"**{len(features)} of {len(plan)} columns** to learn from"
+    if skipped:
+        why = [f"{col} ({_skip_reason(plan.loc[col, 'Use'])})" for col in skipped[:4]]
+        line += "; left out " + ", ".join(why) + (f" and {len(skipped) - 4} more" if len(skipped) > 4 else "")
+    reasons.append(line + ".")
+
+    models = list(MODELS[task])
+    knn = "k-nearest neighbours"
+    if n_rows > AUTO_KNN_MAX_ROWS or len(features) > AUTO_KNN_MAX_FEATURES:
+        models.remove(knn)
+        why = f"{n_rows:,} rows" if n_rows > AUTO_KNN_MAX_ROWS else f"{len(features)} columns"
+        reasons.append(f"**{len(models)} models** compared; k-nearest neighbours is left out, as it's slow and "
+                       f"rarely the best with {why}.")
+    else:
+        reasons.append(f"**All {len(models)} models** compared, from a simple straight-line model to "
+                       "gradient boosting.")
+
+    if n_rows < 500:
+        test_size = 0.25
+    elif n_rows < 5_000:
+        test_size = 0.2
+    elif n_rows < 50_000:
+        test_size = 0.15
+    else:
+        test_size = 0.1
+    reasons.append(f"**{test_size:.0%} of the rows** held back for testing "
+                   f"({math.ceil(n_rows * test_size):,} rows: enough to trust the scores, leaving the rest to learn from).")
+
+    tune = n_rows <= AUTO_TUNE_MAX_ROWS
+    reasons.append("**The best model is tuned** (its settings searched with cross-validation)."
+                   if tune else f"**No tuning**: with {n_rows:,} rows it would take minutes for a small gain.")
+
+    balance = False
+    if task == "classification":
+        counts = df[target].value_counts()
+        balance = bool(counts.iloc[-1] < AUTO_BALANCE_RATIO * counts.iloc[0])
+        if balance:
+            reasons.append(f"**Classes balanced**: the rarest value ({counts.index[-1]}, {counts.iloc[-1]:,} rows) "
+                           f"is much rarer than the commonest ({counts.index[0]}, {counts.iloc[0]:,} rows), so "
+                           "rare ones are given more weight. Models are ranked by F1 (macro), which counts "
+                           "every class equally.")
+    return {"task": task, "features": features, "models": models, "test_size": test_size,
+            "tune": tune, "balance": balance, "reasons": reasons}
 
 
 # ── Prediction ───────────────────────────────────────────────────────────────
