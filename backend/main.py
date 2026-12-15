@@ -455,6 +455,60 @@ def download_csv(table, name, key, index=True, label="Download CSV", container=s
     )
 
 
+# ── Layout for every screen size ─────────────────────────────────────────────
+# st.columns keeps its columns side by side until the window is under 640px,
+# then stacks every column, so on tablets and narrow windows columns get
+# squeezed, and on phones even small cards (key figures) take a row each.
+# grid() and split() instead wrap according to the space actually available
+# (CSS grid / flex-wrap on a keyed container), whatever the device.
+GRID_WIDTHS = (100, 140, 160, 200, 220, 240, 260, 340)
+
+
+def grid(count, min_width, key, **kwargs):
+    """`count` equal columns, each at least min_width px wide (one of
+    GRID_WIDTHS): as many per row as fit, the rest wrap onto more rows."""
+    assert min_width in GRID_WIDTHS, min_width
+    with st.container(key=f"grid{min_width}_{key}"):
+        return st.columns(count, **kwargs)
+
+
+def split(key):
+    """Settings on the left, results on the right; on narrow screens
+    (under ~850px of room) the settings go above the results."""
+    with st.container(key=f"split_{key}"):
+        return st.columns([1, 2.6], gap="large")
+
+
+def layout_css():
+    rules = []
+    for width in GRID_WIDTHS:
+        rules.append(
+            f'[class*="st-key-grid{width}_"] > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"]'
+            f"{{display:grid !important;grid-template-columns:repeat(auto-fit,minmax(min({width}px,100%),1fr))}}"
+        )
+    return "\n".join(rules) + """
+[class*="st-key-grid"] > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]{
+  width:auto !important;min-width:0 !important;flex:none !important}
+[class*="st-key-split_"] > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"]{flex-wrap:wrap !important}
+[class*="st-key-split_"] > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child{
+  flex:1 1 260px !important;min-width:min(260px,100%) !important;width:auto !important}
+[class*="st-key-split_"] > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:last-child{
+  flex:2.6 1 540px !important;min-width:min(540px,100%) !important;width:auto !important}
+/* less empty space above the title; no endless lines on very wide screens */
+[data-testid="stMainBlockContainer"]{padding-top:3.5rem;max-width:1720px}
+.st-key-landing_actions{max-width:560px}
+@media (max-width:640px){
+  [data-testid="stMainBlockContainer"]{padding:3.25rem 1rem 4rem}
+  [data-testid="stMainBlockContainer"] h1{font-size:2rem}
+}
+"""
+
+
+def inject_layout_css():
+    # a style-only st.html takes no space on the page
+    st.html(f"<style>{layout_css()}</style>")
+
+
 # ── Session state ────────────────────────────────────────────────────────────
 DATA_KEYS = ("file_id", "file_name", "raw_df", "cleaned_df", "dataset", "clean_info")
 
@@ -1141,8 +1195,8 @@ def source_buttons(key_prefix=""):
     """The Link / API / Database / Paste buttons, two per row. Opens the chosen dialog."""
     chosen = None
     kinds = list(SOURCE_BUTTONS)
-    for row in (kinds[:2], kinds[2:]):
-        for col, kind in zip(st.columns(2), row):
+    for n, row in enumerate((kinds[:2], kinds[2:])):
+        for col, kind in zip(grid(2, 100, f"{key_prefix}sources_{n}"), row):
             label, icon, prepare, _ = SOURCE_BUTTONS[kind]
             if col.button(label, icon=icon, on_click=prepare, key=f"{key_prefix}open_{kind}",
                           width="stretch", help=SOURCE_HELP[kind]):
@@ -1381,15 +1435,14 @@ def landing_page():
         (":material/model_training:", "4. Predict & share", "Train and compare machine-learning models, and "
          "share your findings as an interactive dashboard."),
     ]
-    for col, (icon, title, text) in zip(st.columns(4), steps):
+    for col, (icon, title, text) in zip(grid(4, 200, "steps"), steps):
         with col.container(border=True):
             st.markdown(f"### {icon}")
             st.markdown(f"**{title}**")
             st.caption(text)
 
     st.write("")
-    left, _ = st.columns([2, 3])
-    with left:
+    with st.container(key="landing_actions"):
         st.button(
             "Try it with sample data",
             type="primary",
@@ -1401,7 +1454,8 @@ def landing_page():
         st.write("")
         st.markdown("**Or load your own data from**")
         source_buttons(key_prefix="landing_")
-        st.caption("Or upload a file in the sidebar: CSV, TSV, Excel (any sheet), JSON, Parquet, ZIP or SQLite.")
+        st.caption("Or upload a file in the sidebar (on a phone, open it with » at the top left): "
+                   "CSV, TSV, Excel (any sheet), JSON, Parquet, ZIP or SQLite.")
 
 
 def overview_tab(df, token):
@@ -1410,7 +1464,7 @@ def overview_tab(df, token):
     n_numeric = int((summary["Type"] == "Number").sum())
     missing_pct = totals["missing_cells"] / max(n_rows * n_cols, 1) * 100
 
-    cols = st.columns(5)
+    cols = grid(5, 140, "kpis_overview")
     cols[0].metric("Rows", f"{n_rows:,}", border=True)
     cols[1].metric("Columns", f"{n_cols:,}", border=True)
     cols[2].metric("Numeric columns", f"{n_numeric:,}", border=True)
@@ -1442,7 +1496,7 @@ def overview_tab(df, token):
 
 
 def statistics_tab(df, token):
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3 = grid(3, 220, "stat_fields")
     stat_type = c1.selectbox("Statistic", list(STAT_TYPES), key="stat_type")
     spec = STAT_TYPES[stat_type]
     metric_names = c2.multiselect(
@@ -1552,7 +1606,7 @@ def show_relationships(result, metric_names, metric_cols, columns, name):
 
 
 def visualize_tab(df, token):
-    left, right = st.columns([1, 2.6], gap="large")
+    left, right = split("viz")
 
     with left:
         category = st.selectbox("Category", list(VIZ_CHARTS), key="viz_category")
@@ -1627,7 +1681,7 @@ def outliers_tab(df, token):
         st.info("Outlier detection needs at least one numeric column.", icon=":material/info:")
         return
 
-    left, right = st.columns([1, 2.6], gap="large")
+    left, right = split("outliers")
     with left:
         family_label = st.radio(
             "Approach",
@@ -1680,7 +1734,7 @@ def show_outlier_result(df, result, family):
     n_checked = int(result.evaluated.sum())
     n_out = int(is_outlier.sum())
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3 = grid(3, 140, "kpis_outliers")
     c1.metric("Rows checked", f"{n_checked:,}", border=True)
     c2.metric("Outlier rows", f"{n_out:,}", border=True)
     c3.metric("Share of rows", f"{n_out / max(n_checked, 1):.1%}", border=True)
@@ -1708,7 +1762,7 @@ def show_outlier_result(df, result, family):
     # chosen columns against each other (across columns)
     cols = result.columns
     if family == "multi_column" and len(cols) >= 2:
-        cx, cy = st.columns(2)
+        cx, cy = grid(2, 160, "outlier_axes")
         x_col = cx.selectbox("Chart X", cols, index=0, key="out_chart_x")
         y_col = cy.selectbox("Chart Y", cols, index=1, key="out_chart_y")
     else:
@@ -1738,7 +1792,7 @@ def show_outlier_result(df, result, family):
         st.caption(f"The {MAX_OUTLIER_ROWS_SHOWN:,} highest-scoring of {len(table):,} outlier rows.")
     st.dataframe(table.head(MAX_OUTLIER_ROWS_SHOWN))
 
-    d1, d2 = st.columns(2)
+    d1, d2 = grid(2, 220, "outlier_downloads")
     download_csv(table, "outlier_rows", key="dl_outliers", index=False,
                  label="Download outlier rows", container=d1)
     download_csv(df[~is_outlier], "data_without_outliers", key="dl_without_outliers", index=False,
@@ -1861,7 +1915,7 @@ def run_training(df, config):
 
 
 def model_tab(df, token):
-    left, right = st.columns([1, 2.6], gap="large")
+    left, right = split("model")
     with left:
         config = model_settings(df, token)
         ready = config is not None and config["features"] and config["models"]
@@ -1947,7 +2001,7 @@ def show_model_results(result):
     )
 
     names = list(modeltrainer.METRICS[task])
-    for column, name in zip(st.columns(len(names)), names):
+    for column, name in zip(grid(len(names), 140, "kpis_model"), names):
         model_metric(column, name, result.metrics[name], result.baseline[name], task)
     st.caption("Scores on the test rows. The small figures show the difference from the baseline "
                "(green is better).")
@@ -1981,7 +2035,7 @@ def show_model_results(result):
 
     viz = vizualize(current_theme())
     frame = result.test_frame
-    c1, c2 = st.columns(2)
+    c1, c2 = grid(2, 340, "model_charts")
     if task == "classification":
         c1.plotly_chart(viz.confusion_matrix(frame["Actual"], frame["Predicted"]), key="model_chart_cm")
         if len(result.classes) == 2:
@@ -2011,7 +2065,7 @@ def show_model_results(result):
 
     dashboard_button({"kind": "model", "title": f"Predicting {result.target}", "width": "full"},
                      key="dash_add_model")
-    d1, d2 = st.columns(2)
+    d1, d2 = grid(2, 220, "model_downloads")
     download_csv(frame, "test_predictions", key="dl_test_predictions", index=False,
                  label="Download test predictions", container=d1)
     d2.download_button(
@@ -2049,7 +2103,7 @@ def prediction_panel(result, run_id):
     data = st.session_state.raw_df if st.session_state.cleaned_df is None else st.session_state.cleaned_df
     with st.form(f"mdl_form_{run_id}", border=True):
         values = {}
-        columns = st.columns(3)
+        columns = grid(3, 200, "predict_inputs")
         for i, (col, kind) in enumerate(result.plan["Kind"].items()):
             source = data[col] if col in data.columns else pd.Series(dtype=object)
             key = f"mdl_in_{run_id}_{i}"
@@ -2431,15 +2485,11 @@ def item_editor(index, item, count):
         key = f"dashw_title_{item['id']}"
         if key not in st.session_state:
             st.session_state[key] = item.get("title", "")
-        st.text_input(f"{icon} {label}", key=key, on_change=sync_item, args=(item["id"], "title"),
-                      placeholder="Title (optional)" if item["kind"] == "text" else label)
-        if item["kind"] == "text":
-            text_key = f"dashw_text_{item['id']}"
-            if text_key not in st.session_state:
-                st.session_state[text_key] = item.get("text", "")
-            st.text_area("Text", key=text_key, on_change=sync_item, args=(item["id"], "text"), height=90,
-                         label_visibility="collapsed", placeholder="Notes, findings, a heading... (Markdown)")
-        with st.container(horizontal=True, gap="small", horizontal_alignment="right"):
+        with st.container(horizontal=True, gap="small", vertical_alignment="center"):
+            st.text_input(label, key=key, on_change=sync_item, args=(item["id"], "title"), icon=icon,
+                          label_visibility="collapsed", width="stretch",
+                          placeholder="Title (optional)" if item["kind"] == "text" else label,
+                          help=f"{label}: the card's title")
             full = item.get("width") == "full"
             st.button(":material/width_normal:" if full else ":material/width_full:", key=f"dash_w_{item['id']}",
                       type="tertiary", on_click=toggle_width, args=(index,),
@@ -2450,6 +2500,12 @@ def item_editor(index, item, count):
                       on_click=move_item, args=(index, 1), disabled=index == count - 1, help="Move down")
             st.button(":material/delete:", key=f"dash_rm_{item['id']}", type="tertiary",
                       on_click=remove_item, args=(index,), help="Remove")
+        if item["kind"] == "text":
+            text_key = f"dashw_text_{item['id']}"
+            if text_key not in st.session_state:
+                st.session_state[text_key] = item.get("text", "")
+            st.text_area("Text", key=text_key, on_change=sync_item, args=(item["id"], "text"), height=90,
+                         label_visibility="collapsed", placeholder="Notes, findings, a heading... (Markdown)")
 
 
 def add_menu(df):
@@ -2573,7 +2629,7 @@ def dashboard_tab(df, token):
     if st.session_state.get("dash_layout_error"):
         st.error(st.session_state.pop("dash_layout_error"), icon=":material/error:")
 
-    left, right = st.columns([1, 2.6], gap="large")
+    left, right = split("dashboard")
     with left:
         st.text_input("Title", key="dash_title", placeholder=str(st.session_state.file_name))
         st.text_area("Description", key="dash_description", height=80,
@@ -2598,7 +2654,7 @@ def dashboard_tab(df, token):
             dashboard_empty(df)
             return
         with st.container(border=True):
-            c1, c2 = st.columns([1, 1.4], vertical_alignment="bottom")
+            c1, c2 = grid(2, 260, "dash_export", vertical_alignment="bottom")
             if "dash_theme" not in st.session_state:
                 st.session_state.dash_theme = current_theme().title()
             c1.segmented_control("Theme", ["Light", "Dark"], key="dash_theme", required=True,
@@ -2614,7 +2670,7 @@ def dashboard_tab(df, token):
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                    icon=":material/table:", key="dash_dl_xlsx",
                                    help="The tables (one sheet each), chart images and key figures.")
-            o1, o2 = st.columns(2)
+            o1, o2 = grid(2, 240, "dash_options")
             o1.toggle("Include the data", key="dash_include_data",
                       help="Adds the data as a CSV download inside the HTML file (up to 20 MB), "
                       "and as a sheet in the Excel workbook.")
@@ -2661,7 +2717,7 @@ def show_dashboard_preview(df, token):
 
 
 def show_card_row(row):
-    columns = st.columns(2) if row[0][1].width != "full" else [st.container()]
+    columns = grid(2, 340, f"dash_row_{row[0][0]['id']}") if row[0][1].width != "full" else [st.container()]
     for column, (item, card) in zip(columns, row):
         with column.container(border=True):
             if card.title:
@@ -2677,10 +2733,8 @@ def show_block(block, key):
     if block.title:
         st.markdown(f"**{block.title}**")
     if block.kind == "kpis":
-        per_row = 5 if len(block.content) > 3 else len(block.content)
-        for start in range(0, len(block.content), per_row):
-            for column, (label, value, hint) in zip(st.columns(per_row), block.content[start:start + per_row]):
-                column.metric(label, value, help=hint or None, border=True)
+        for column, (label, value, hint) in zip(grid(len(block.content), 140, f"kpis_{key}"), block.content):
+            column.metric(label, value, help=hint or None, border=True)
     elif block.kind == "table":
         st.dataframe(block.content, hide_index=not block.index, height=min(38 + 35 * len(block.content), 400))
     elif block.kind == "plotly":
@@ -2734,6 +2788,7 @@ def main():
         layout="wide",
     )
     keep_widget_state()
+    inject_layout_css()
     if not sidebar():
         landing_page()
         return
