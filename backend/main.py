@@ -20,9 +20,33 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from modules.EDA import clean, descriptive_stats
-from modules.DataViz import vizualize
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
-from modules import apiclient, databases, modeltrainer, sources
+from modules import apiclient, databases, sources
+
+
+class LazyModule:
+    """Stands in for a module and imports it the first time it is used.
+
+    The charting (matplotlib, seaborn, plotly) and modelling (scikit-learn)
+    libraries take seconds to import on a cold server, and the landing page
+    needs neither: importing them lazily lets the first page show sooner.
+    prewarm() then imports them in the background."""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, attr):
+        import importlib
+
+        return getattr(importlib.import_module(self._name), attr)
+
+
+modeltrainer = LazyModule("modules.modeltrainer")
+_dataviz = LazyModule("modules.DataViz")
+
+
+def vizualize(theme):
+    return _dataviz.vizualize(theme)
 
 
 # ── Configuration: statistics ────────────────────────────────────────────────
@@ -375,6 +399,88 @@ def feature_plan(token, target, _df):
     return modeltrainer.plan_features(_df, target), modeltrainer.detect_task(_df[target])
 
 
+THEME_CHOICES = {"Light": "Light", "Dark": "Dark", "System": "Auto"}
+# Clicks the theme in Streamlit's own menu (⋮ at the top right), which switches
+# the theme without reloading the page and remembers it in this browser.
+THEME_SCRIPT = """<script>
+(() => {
+  const want = %s, q = (s) => document.querySelector(s);
+  const pick = () => q('[data-testid="stMainMenuItem-theme-' + want + '"]');
+  const button = q('[data-testid="stMainMenuButton"]');
+  if (!button) return;
+  const hide = document.createElement("style");  // no flash of the menu
+  hide.textContent = '[data-testid="stMainMenuPopover"]{opacity:0 !important}';
+  document.head.appendChild(hide);
+  if (!pick()) button.click();
+  let tries = 0;
+  const timer = setInterval(() => {
+    const item = pick();
+    if (item || ++tries > 40) {
+      clearInterval(timer);
+      if (item && item.getAttribute("aria-checked") !== "true") item.click();
+      if (q('[data-testid="stMainMenuPopover"]')) button.click();  // close the menu
+      setTimeout(() => hide.remove(), 300);
+    }
+  }, 25);
+})();
+</script>"""
+# The app only learns the theme when it runs, so charts drawn as images would
+# keep the old theme's colours. Whenever the theme changes (this switch, the ⋮
+# menu, or the device's setting under Auto), click the hidden "theme_redraw"
+# button to run the app again.
+THEME_WATCH_SCRIPT = """<script>
+(() => {
+  if (window.automatorThemeWatch) return;
+  window.automatorThemeWatch = true;
+  const background = () => {
+    const app = document.querySelector(".stApp");
+    return app ? getComputedStyle(app).backgroundColor : "";
+  };
+  let last = background();
+  setInterval(() => {
+    const now = background();
+    if (now && last && now !== last) {
+      const redraw = document.querySelector(".st-key-theme_redraw button");
+      if (redraw) redraw.click();
+    }
+    last = now || last;
+  }, 400);
+})();
+</script>"""
+
+
+def apply_theme():
+    if st.session_state.theme_choice is None:  # clicking the chosen one again
+        st.session_state.theme_choice = st.session_state.get("theme_last", "Light")
+        return
+    st.session_state.theme_last = st.session_state.theme_choice
+    st.session_state.theme_apply = True
+
+
+def theme_changed():
+    # a change made in the ⋮ menu: show it in the switch too (Auto stays Auto)
+    if st.session_state.get("theme_choice") != "System":
+        st.session_state.theme_choice = st.session_state.theme_last = (
+            "Dark" if current_theme() == "dark" else "Light")
+
+
+def theme_switch():
+    """Light / Dark / Auto (follow the device). Shown in the sidebar; the same
+    choice is also in the ⋮ menu at the top right."""
+    if "theme_choice" not in st.session_state:  # show the theme in use
+        st.session_state.theme_choice = "Dark" if current_theme() == "dark" else "Light"
+    choice = st.segmented_control("Theme", list(THEME_CHOICES), key="theme_choice", format_func=THEME_CHOICES.get,
+                                  on_change=apply_theme, label_visibility="collapsed", width="stretch",
+                                  help="Auto follows your device's light or dark setting.")
+    with st.container(key="theme_redraw"):  # hidden (layout_css)
+        st.button("Redraw", key="theme_redraw_button", on_click=theme_changed)
+        st.html(THEME_WATCH_SCRIPT, unsafe_allow_javascript=True)
+        if st.session_state.pop("theme_apply", False) and choice:
+            import json
+
+            st.html(THEME_SCRIPT % json.dumps(choice), unsafe_allow_javascript=True)
+
+
 def current_theme():
     # "light" or "dark": the theme the user's browser shows (Settings menu,
     # or their system setting by default)
@@ -461,7 +567,7 @@ def download_csv(table, name, key, index=True, label="Download CSV", container=s
 # squeezed, and on phones even small cards (key figures) take a row each.
 # grid() and split() instead wrap according to the space actually available
 # (CSS grid / flex-wrap on a keyed container), whatever the device.
-GRID_WIDTHS = (100, 140, 160, 200, 220, 240, 260, 340)
+GRID_WIDTHS = (100, 140, 160, 180, 200, 220, 240, 260, 340, 380)
 
 
 def grid(count, min_width, key, **kwargs):
@@ -497,6 +603,7 @@ def layout_css():
 /* less empty space above the title; no endless lines on very wide screens */
 [data-testid="stMainBlockContainer"]{padding-top:3.5rem;max-width:1720px}
 .st-key-landing_actions{max-width:560px}
+.st-key-theme_redraw{display:none}
 @media (max-width:640px){
   [data-testid="stMainBlockContainer"]{padding:3.25rem 1rem 4rem}
   [data-testid="stMainBlockContainer"] h1{font-size:2rem}
@@ -1287,6 +1394,7 @@ def sidebar():
     with st.sidebar:
         st.title(":material/precision_manufacturing: The Automator", anchor=False)
         st.caption("Load data, clean it, explore it, and train models on it.")
+        theme_switch()
 
         # the key changes to empty the uploader when data comes from elsewhere
         upload = st.file_uploader(
@@ -1435,11 +1543,15 @@ def landing_page():
         (":material/model_training:", "4. Predict & share", "Train and compare machine-learning models, and "
          "share your findings as an interactive dashboard."),
     ]
-    for col, (icon, title, text) in zip(grid(4, 200, "steps"), steps):
-        with col.container(border=True):
-            st.markdown(f"### {icon}")
-            st.markdown(f"**{title}**")
-            st.caption(text)
+    # two pairs, so the steps show 4, 2 + 2 or 1 per row, never 3 + 1; a pair
+    # (380px) is always wide enough for its two steps side by side (2 x 180px)
+    for n, pair in enumerate(grid(2, 380, "steps")):
+        with pair:
+            for col, (icon, title, text) in zip(grid(2, 180, f"steps_{n}"), steps[2 * n:2 * n + 2]):
+                with col.container(border=True):
+                    st.markdown(f"### {icon}")
+                    st.markdown(f"**{title}**")
+                    st.caption(text)
 
     st.write("")
     with st.container(key="landing_actions"):
@@ -2781,6 +2893,32 @@ def keep_widget_state():
             st.session_state[key] = st.session_state[key]
 
 
+# imported in the background once the first page is shown (see LazyModule)
+PREWARM_DELAY = 2  # seconds
+PREWARM_MODULES = ("modules.DataViz", "modules.modeltrainer", "scipy.stats", "scipy.spatial", "modules.imputer")
+
+
+@st.cache_resource(show_spinner=False)
+def prewarm():
+    """Import the slow libraries in a background thread, once per server, so
+    the first chart, model or smart fill doesn't wait for them."""
+    import importlib
+    import threading
+
+    def run():
+        # wait until this page has been sent: imports hold Python's lock (GIL)
+        # and would slow down drawing it
+        time.sleep(PREWARM_DELAY)
+        for name in PREWARM_MODULES:
+            try:
+                importlib.import_module(name)
+            except Exception:  # the import is retried, and reported, when it's used
+                pass
+
+    threading.Thread(target=run, name="prewarm", daemon=True).start()
+    return True
+
+
 def main():
     st.set_page_config(
         page_title="The Automator",
@@ -2791,6 +2929,7 @@ def main():
     inject_layout_css()
     if not sidebar():
         landing_page()
+        prewarm()
         return
 
     df, token = current_data()
@@ -2807,6 +2946,7 @@ def main():
         if tab.open is not False:
             with tab:
                 render(df, token)
+    prewarm()
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 [theme]
-# Light and dark themes: users switch in the app's menu (⋮ > Settings), and
-# by default the app follows their system setting. Colours are chosen for
-# WCAG AA contrast (text 4.5:1, chart marks and controls 3:1) and match the
-# chart colours in backend/modules/DataViz.py (THEMES).
+# Light and dark themes: users switch in the sidebar (Light / Dark / Auto) or
+# in the ⋮ menu at the top right; Auto (the default) follows their device.
+# Colours are chosen for WCAG AA contrast (text 4.5:1, chart marks and
+# controls 3:1) and match the chart colours in backend/modules/DataViz.py (THEMES).
 baseRadius = "0.6rem"
 
 [theme.light]
@@ -33,9 +33,22 @@ backgroundColor = "#151925"
 secondaryBackgroundColor = "#1F2433"
 
 [client]
-# hide the developer menu items (Deploy, Rerun...) from visitors
-toolbarMode = "minimal"
+# "viewer": the ⋮ menu has the theme choice (and Print), but none of the
+# developer items (Deploy, Rerun...). The sidebar's theme switch drives this
+# menu, so it must not be "minimal", which hides the menu.
+toolbarMode = "viewer"
+
+[server]
+# Don't watch the source files for changes (reloading the app when they're
+# saved): after every run the watcher checks every imported module, which
+# takes up to a second once scikit-learn and the charting libraries are loaded.
+# While developing, start the app with --server.fileWatcherType auto.
+fileWatcherType = "none"
 
 [global]
 # main.keep_widget_state() re-saves tab widgets' values on purpose
 disableWidgetStateDuplicationWarning = true
+
+[browser]
+# no usage-statistics requests to Streamlit from visitors' browsers
+gatherUsageStats = false

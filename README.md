@@ -16,7 +16,7 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 - 📁 **Many Data Sources**: Upload a file (CSV/TSV, Excel with any number of sheets, JSON, Parquet, ZIP, SQLite), open a link (Google Sheets, Google Drive, Dropbox, OneDrive, GitHub, S3 or any web address), call a web API, query a database (PostgreSQL, MySQL, BigQuery, Snowflake), or paste cells from a spreadsheet. Or try the app with built-in sample data. See [Data Sources](#data-sources) below.  
 - 🧹 **Automatic Cleaning**: Pick the columns to fill and a method: **Smart fill** (a machine-learning imputer that predicts each value from the other columns; large files train several columns in parallel) or **Quick fill** (median for numbers and dates, most common value for text; instant). Then switch between the original and cleaned data. Cleaned results are cached on disk (`~/.cache/the_automator/cleaned`, last 20 results; set `AUTOMATOR_CACHE_DIR` to move it), so re-cleaning the same file is instant, even after a restart.  
 - 📱 **Any Screen Size**: Works on phones, tablets, laptops and wide monitors. Cards, figures and buttons wrap to fit the screen, and each tab's settings sit beside the results on wide screens or above them on narrow ones. On a phone, open the sidebar (upload and cleaning) with » at the top left.  
-- 🌗 **Light and Dark Mode**: Follows your system setting; switch any time in ⋮ menu → Settings. Charts are drawn to match the theme.  
+- 🌗 **Light and Dark Mode**: Switch with **Light / Dark / Auto** at the top of the sidebar (or in the ⋮ menu at the top right); Auto follows your device. Your choice is remembered in your browser, and charts are drawn to match the theme.  
 - 🗂️ **Overview**: Row/column counts, missing values, duplicates, a per-column summary and a data preview.  
 - 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
 - 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  
@@ -178,6 +178,9 @@ backend/
    ```bash
    streamlit run backend/main.py
    ```
+   While changing the code, add `--server.fileWatcherType auto` so the app reloads when you save a file. It is off by default because it slows down the first page.
+
+   To make the app start fast, the charting and machine-learning libraries are imported in the background after the first page is shown, instead of before it.
 
 ---
 

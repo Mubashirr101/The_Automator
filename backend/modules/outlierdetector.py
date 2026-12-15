@@ -19,8 +19,18 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy import stats
-from scipy.spatial import cKDTree
+
+
+def _stats():
+    from scipy import stats  # imported on first use: it takes ~0.4s
+
+    return stats
+
+
+def cKDTree(data):
+    from scipy.spatial import cKDTree as tree
+
+    return tree(data)
 
 
 @dataclass
@@ -305,7 +315,7 @@ class OutlierDetector:
     @staticmethod
     def _critical_value(m, alpha):
         # two-sided Grubbs / ESD critical value for a sample of size m
-        t = stats.t.ppf(1 - alpha / (2 * m), m - 2)
+        t = _stats().t.ppf(1 - alpha / (2 * m), m - 2)
         return (m - 1) / np.sqrt(m) * np.sqrt(t**2 / (m - 2 + t**2))
 
     def grubbs(self, x, alpha=0.05, max_outliers=10):
@@ -408,8 +418,8 @@ class OutlierDetector:
             raw = MinCovDet(random_state=0).fit(self._sample(X, self.MAX_MCD_ROWS))
             location, covariance = raw.raw_location_, raw.raw_covariance_
             d2 = self._squared_distances(X, location, covariance)
-            d2 /= np.median(d2) / stats.chi2(p).isf(0.5)  # consistency correction
-            inliers = X[d2 < stats.chi2(p).isf(0.025)]  # reweighting
+            d2 /= np.median(d2) / _stats().chi2(p).isf(0.5)  # consistency correction
+            inliers = X[d2 < _stats().chi2(p).isf(0.025)]  # reweighting
             if len(inliers) > p:
                 location = inliers.mean(axis=0)
                 covariance = np.atleast_2d(np.cov(inliers, rowvar=False, bias=True))
@@ -418,7 +428,7 @@ class OutlierDetector:
             location = X.mean(axis=0)
             covariance = np.atleast_2d(np.cov(X, rowvar=False, bias=True))
         d2 = self._squared_distances(X, location, covariance)
-        cutoff = stats.chi2.ppf(1 - alpha, df=p)
+        cutoff = _stats().chi2.ppf(1 - alpha, df=p)
         return np.sqrt(d2), d2 > cutoff, f"squared distance > χ²({p}) cut-off at α = {alpha:g}"
 
     @staticmethod
