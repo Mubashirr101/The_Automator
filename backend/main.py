@@ -1,8 +1,22 @@
 # streamlit ui homepage
+import io
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 from modules.EDA import clean, summarize, descriptive_stats
+
+
+@st.cache_data(show_spinner="Reading CSV...")
+def load_csv(file_bytes):
+    # Cached on the file's contents, so reruns don't re-parse the upload
+    return pd.read_csv(io.BytesIO(file_bytes))
+
+
+@st.cache_data(show_spinner="Cleaning data...")
+def clean_data(df):
+    # NaNImputer trains a model per column, so only ever run it once per dataset
+    return clean(df.copy())
 
 
 class AutomatorApp:
@@ -13,29 +27,40 @@ class AutomatorApp:
         # CSV file input
         csv_file = st.file_uploader(label="Upload the CSV file: ", type="csv")
 
-        # Process the uploaded file
-        if csv_file is not None:
-            # Read and display the uploaded CSV
-            self.data = pd.read_csv(csv_file)
-            with st.expander("View Data"):
-                st.dataframe(self.data)
-            # button for cleaning the data
-            clean_button = st.button("Clean")
-            self.uncleaned_df = self.data.copy()
-            self.cleaned_df = pd.DataFrame()
-            if clean_button:
-                self.cleaned_df = clean(self.uncleaned_df)
-                with st.expander("View Cleaned Data"):
-                    st.dataframe(self.cleaned_df)
-
-            # Multiple Tabs for Data Analysis
-            tab1, tab2 = st.tabs(["Data Description", "Data Vizualization"])
-
-            with tab1:
-                self.data_description(self.cleaned_df,self.uncleaned_df)
-
-        else:
+        if csv_file is None:
+            # Forget the previous dataset when the file is removed
+            for key in ("file_id", "uncleaned_df", "cleaned_df"):
+                st.session_state.pop(key, None)
             st.warning("Please upload a CSV file to proceed.")
+            return
+
+        # Streamlit reruns this script on every interaction, so the data lives
+        # in session_state; it is reset only when a different file is uploaded.
+        file_id = getattr(csv_file, "file_id", None) or (csv_file.name, csv_file.size)
+        if st.session_state.get("file_id") != file_id:
+            st.session_state.file_id = file_id
+            st.session_state.uncleaned_df = load_csv(csv_file.getvalue())
+            st.session_state.cleaned_df = None
+
+        self.uncleaned_df = st.session_state.uncleaned_df
+
+        with st.expander("View Data"):
+            st.dataframe(self.uncleaned_df)
+
+        # button for cleaning the data
+        if st.button("Clean"):
+            st.session_state.cleaned_df = clean_data(self.uncleaned_df)
+
+        self.cleaned_df = st.session_state.cleaned_df
+        if self.cleaned_df is not None:
+            with st.expander("View Cleaned Data"):
+                st.dataframe(self.cleaned_df)
+
+        # Multiple Tabs for Data Analysis
+        tab1, tab2 = st.tabs(["Data Description", "Data Vizualization"])
+
+        with tab1:
+            self.data_description(self.cleaned_df, self.uncleaned_df)
 
     def data_description(self, cleaned_df,unclean_df):
 
@@ -113,25 +138,35 @@ class AutomatorApp:
             if ds_type_opt == "Shape & Spread":
                 pass
             else:
-                if dataset_choice == "Cleaned":                    
-                    ds_cols_options = self.cleaned_df.columns.tolist()
+                if dataset_choice == "Cleaned" and cleaned_df is not None:
+                    ds_cols_options = cleaned_df.columns.tolist()
                     ds_cols_options.insert(0, "All")
 
                 elif dataset_choice == "Uncleaned":
-                    ds_cols_options = self.uncleaned_df.columns.tolist()
+                    ds_cols_options = unclean_df.columns.tolist()
                     ds_cols_options.insert(0, "All")
 
             ds_cols = col2.selectbox("Columns", ds_cols_options)
 
             ds_submit = st.button("Submit")
 
+        if dataset_choice == "Cleaned" and cleaned_df is None:
+            st.info("Press 'Clean' above to generate the cleaned dataset.")
+
         if ds_submit:
+            if dataset_choice is None:
+                st.warning("Choose a dataset (Cleaned or Uncleaned) first.")
+                return
+            if dataset_choice == "Cleaned" and cleaned_df is None:
+                st.warning("The data hasn't been cleaned yet. Press 'Clean' first.")
+                return
+
             st.write(ds_type_opt, ds_metric, dataset_choice, ds_cols)
 
             if dataset_choice == "Cleaned":
-                df = self.cleaned_df.copy()
-            elif dataset_choice == "Uncleaned":
-                df = self.uncleaned_df.copy()
+                df = cleaned_df.copy()
+            else:
+                df = unclean_df.copy()
 
             if ds_type_opt == "Central Tendency":
                 # Central tendency
