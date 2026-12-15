@@ -12,12 +12,14 @@
 # OneDrive are turned into direct download links (see download_url).
 import csv
 import decimal
+import hashlib
 import io
 import json
 import os
 import re
 import sqlite3
 import tempfile
+import threading
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -204,17 +206,56 @@ def read_pasted(text):
 
 
 # ── Excel ────────────────────────────────────────────────────────────────────
-def _excel_grids(content, sheets=None):
-    """{sheet: grid DataFrame with no header} for the chosen (or all) sheets."""
+# The last few workbooks read, so listing the sheets, offering header rows and
+# reading the data parse a workbook once instead of three times.
+_WORKBOOKS = {}
+_WORKBOOKS_KEPT = 2
+_workbooks_lock = threading.Lock()
+
+
+def _excel_engine():
+    """"calamine" (a Rust reader, 5-10x faster than openpyxl) when installed."""
+    import importlib.util
+
+    return "calamine" if importlib.util.find_spec("python_calamine") else None
+
+
+def _read_workbook(content):
+    engine = _excel_engine()
     try:
-        grids = pd.read_excel(io.BytesIO(content), sheet_name=sheets, header=None)
+        try:
+            return pd.read_excel(io.BytesIO(content), sheet_name=None, header=None, engine=engine)
+        except ImportError:
+            raise
+        except Exception:
+            if engine is None:
+                raise
+            # a file calamine can't read: try pandas' usual reader
+            return pd.read_excel(io.BytesIO(content), sheet_name=None, header=None)
     except ImportError as e:
         raise SourceError(f"reading Excel files needs an extra package: {e}") from None
     except ValueError as e:
         raise SourceError(str(e)) from None
     except Exception as e:
         raise SourceError(f"couldn't read the Excel file: {e}") from None
-    return grids if isinstance(grids, dict) else {sheets: grids}
+
+
+def _excel_grids(content, sheets=None):
+    """{sheet: grid DataFrame with no header} for the chosen (or all) sheets.
+    The grids are shared: callers mustn't change them in place."""
+    key = hashlib.sha1(content).hexdigest()
+    with _workbooks_lock:
+        grids = _WORKBOOKS.pop(key, None)
+        if grids is None:
+            grids = _read_workbook(content)
+        _WORKBOOKS[key] = grids  # most recently used last
+        while len(_WORKBOOKS) > _WORKBOOKS_KEPT:
+            _WORKBOOKS.pop(next(iter(_WORKBOOKS)))
+    if sheets is None:
+        return dict(grids)
+    if sheets not in grids:
+        raise SourceError(f'the workbook has no sheet called "{sheets}".')
+    return {sheets: grids[sheets]}
 
 
 def excel_sheets(content):

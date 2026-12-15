@@ -8,6 +8,7 @@ numpy>=2.3.1,<2.4           # verstack 4.3.11 requires ~=2.3.1
 pyarrow>=19.0.0             # also reads Parquet files
 openpyxl>=3.1.0             # Excel .xlsx / .xlsm
 xlrd>=2.0.1                 # old Excel .xls
+python-calamine>=0.3        # fast Excel reader (5-10x openpyxl); openpyxl is the fallback
 
 # ── Databases (see requirements-warehouses.txt for BigQuery and Snowflake) ───
 SQLAlchemy>=2.0
