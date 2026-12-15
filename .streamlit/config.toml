@@ -7,3 +7,7 @@ textColor = "#1F2937"
 [client]
 # hide the developer menu items (Deploy, Rerun...) from visitors
 toolbarMode = "minimal"
+
+[global]
+# main.keep_widget_state() re-saves tab widgets' values on purpose
+disableWidgetStateDuplicationWarning = true

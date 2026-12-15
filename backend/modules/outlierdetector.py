@@ -418,10 +418,19 @@ class OutlierDetector:
         from sklearn.neighbors import NearestNeighbors
 
         k = int(min(n_neighbors, len(X) - 1))
-        # k + 1 because each row is its own nearest neighbour
-        model = NearestNeighbors(n_neighbors=k + 1, metric=metric).fit(X)
-        distances, _ = model.kneighbors(X)
-        scores = distances[:, -1]
+        if len(X) <= self.MAX_FIT_ROWS:
+            # k + 1 because each row is its own nearest neighbour
+            model = NearestNeighbors(n_neighbors=k + 1, metric=metric).fit(X)
+            scores = model.kneighbors(X)[0][:, -1]
+        else:
+            # distance to the k-th nearest row of a sample (exact search over
+            # every row is slow on large data); sampled rows skip themselves
+            idx = np.random.default_rng(0).choice(len(X), self.MAX_FIT_ROWS, replace=False)
+            model = NearestNeighbors(n_neighbors=k + 1, metric=metric).fit(X[idx])
+            distances = model.kneighbors(X)[0]
+            in_sample = np.zeros(len(X), dtype=bool)
+            in_sample[idx] = True
+            scores = np.where(in_sample, distances[:, k], distances[:, k - 1])
         flags, threshold = self._top_share(scores, contamination)
         return scores, flags, threshold
 

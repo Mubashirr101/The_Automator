@@ -1,7 +1,89 @@
 from itertools import combinations
 
 from verstack import NaNImputer
+import numpy as np
 import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+
+
+class FastNaNImputer(NaNImputer):
+    """verstack's NaNImputer with two speed fixes.
+
+    - The training sample is capped at train_sample_size rows in total.
+      verstack's stratified sampling caps each *class* instead, so a
+      categorical column trained on the whole dataset however large it was.
+    - LightGBM runs single-threaded (see _select_params).
+    - Columns with many categories are predicted with a random forest
+      instead of LightGBM. LightGBM grows one tree per class per boosting
+      round (~20,000 trees for 200 categories); a forest's trees handle all
+      classes at once. Same accuracy in testing, several times faster.
+
+    Overrides internal methods of verstack 4.3.x (pinned in
+    requirements.txt); everything else is verstack's own logic.
+    """
+
+    MANY_CLASSES = 10
+
+    def _sample_data(self, df, col):
+        nan_ix = df.index[df[col].isnull()]
+        non_nan = df[col].drop(nan_ix)
+        size = self._train_sample_size
+        if len(non_nan) <= size:
+            return non_nan.index, nan_ix
+        if self._define_objective(non_nan) in ("binary", "multiclass"):
+            # proportional stratified sample, keeping at least one row of each class
+            frac = size / len(non_nan)
+            train_ix = non_nan.groupby(non_nan, group_keys=False).apply(
+                lambda s: s.sample(max(1, round(len(s) * frac)), random_state=0)
+            ).index
+        else:
+            train_ix = non_nan.sample(n=size, random_state=0).index
+        return train_ix, nan_ix
+
+    def _select_params(self, objective, y):
+        params = super()._select_params(objective, y)
+        # verstack uses every core (n_jobs=-1). LightGBM's threads spin-wait,
+        # so when the CPU is busy (another user, another request) training
+        # slows down dramatically: 74s instead of 2s in testing. One thread
+        # is as fast on these small models and safe on a shared server.
+        params["n_jobs"] = 1
+        return params
+
+    def _train_predict_decode(self, params, X_train, y_train, X_test):
+        if params["objective"] == "multiclass" and params["num_classes"] > self.MANY_CLASSES:
+            forest = RandomForestClassifier(
+                n_estimators=50, min_samples_leaf=2, n_jobs=-1, random_state=0
+            )
+            forest.fit(np.asarray(X_train, dtype=float), y_train)
+            return forest.predict(np.asarray(X_test, dtype=float))
+        return super()._train_predict_decode(params, X_train, y_train, X_test)
+
+
+# above this many (row pairs x columns), kendall_matrix uses pandas instead
+KENDALL_MAX_CELLS = 30_000_000
+
+
+def kendall_matrix(num):
+    """Kendall's tau-b for every pair of columns, like num.corr("kendall").
+
+    pandas runs one scipy call per column pair, which takes seconds for
+    wide data. Without missing values all pairs can be done at once: tau-b
+    is the normalised dot product of the columns' sign(x_i - x_j) vectors
+    over all row pairs i < j, so one matrix product gives every pair.
+    """
+    n, p = num.shape
+    row_pairs = n * (n - 1) // 2
+    if num.isna().any().any() or row_pairs * p > KENDALL_MAX_CELLS or n < 2:
+        return num.corr(method="kendall")
+    values = num.to_numpy(dtype=float)
+    i, j = np.triu_indices(n, k=1)
+    signs = np.sign(values[i] - values[j]).astype(np.float32)  # row pairs x columns
+    concordance = signs.T @ signs  # (pairs not tied in x) on the diagonal
+    norm = np.sqrt(np.outer(np.diag(concordance), np.diag(concordance)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tau = np.where(norm > 0, concordance / norm, np.nan)
+    np.fill_diagonal(tau, 1.0)
+    return pd.DataFrame(tau, index=num.columns, columns=num.columns)
 
 
 class descriptive_stats:
@@ -148,28 +230,29 @@ class descriptive_stats:
         Crosstabs are only built for low-cardinality categorical columns.
         """
         pair_columns = ["Column 1", "Column 2", "Pearson", "Spearman", "Kendall", "Covariance"]
-        rows = []
 
         # Compute each matrix once instead of once per column pair
         num = df.select_dtypes(include="number")
         if num.shape[1] >= 2:
             pearson = num.corr(method="pearson")
             spearman = num.corr(method="spearman")
-            kendall = num.corr(method="kendall")
+            kendall = kendall_matrix(num)
             cov = num.cov()
             # each unordered pair once: (a, b) but not also (b, a)
-            for col1, col2 in combinations(num.columns, 2):
-                rows.append(
-                    [
-                        col1,
-                        col2,
-                        pearson.loc[col1, col2],
-                        spearman.loc[col1, col2],
-                        kendall.loc[col1, col2],
-                        cov.loc[col1, col2],
-                    ]
-                )
-        pairs = pd.DataFrame(rows, columns=pair_columns)
+            i, j = np.triu_indices(num.shape[1], k=1)
+            names = np.asarray(num.columns, dtype=object)
+            pairs = pd.DataFrame(
+                {
+                    "Column 1": names[i],
+                    "Column 2": names[j],
+                    "Pearson": pearson.to_numpy()[i, j],
+                    "Spearman": spearman.to_numpy()[i, j],
+                    "Kendall": kendall.to_numpy()[i, j],
+                    "Covariance": cov.to_numpy()[i, j],
+                }
+            )
+        else:
+            pairs = pd.DataFrame(columns=pair_columns)
 
         # Crosstabs of continuous columns are as big as rows x rows, so only
         # categorical columns with a small number of categories are used
@@ -240,7 +323,7 @@ def summarize(df, output_format="html"):
 
 
 def clean(df, strategy="NaNImputer"):
-    imputer = NaNImputer()
+    imputer = FastNaNImputer(train_sample_size=20000, verbose=False)
     df_imputed = imputer.impute(df)
     print(f"Message from EDA.clean: Data is cleaned using '{strategy}'.")
     return df_imputed

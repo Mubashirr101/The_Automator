@@ -215,9 +215,14 @@ def load_csv(file_bytes):
     empty_unnamed = [c for c in df.columns if c.startswith("Unnamed: ") and df[c].isna().all()]
     df = df.drop(columns=empty_unnamed)
     # "95,080" style numbers come in as text: convert columns that are all such numbers
+    number = r"-?\d{1,3}(,\d{3})+(\.\d+)?|-?\d+(\.\d+)?"
     for col in df.columns[df.dtypes == object]:
+        # check a sample first: ordinary text columns are ruled out cheaply
+        sample = df[col].head(500).dropna().astype(str)
+        if sample.empty or not sample.str.fullmatch(number).all():
+            continue
         values = df[col].dropna().astype(str)
-        if len(values) and values.str.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?|-?\d+(\.\d+)?").all():
+        if values.str.fullmatch(number).all():
             df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", "", regex=False), errors="coerce")
     return df
 
@@ -381,23 +386,12 @@ def rounded(table, digits=4):
     return table.round({c: digits for c in floats}) if len(floats) else table
 
 
-@st.cache_data(show_spinner=False, max_entries=32)
-def csv_bytes(fingerprint, _table, index):
-    return _table.to_csv(index=index).encode("utf-8")
-
-
 def download_csv(table, name, key, index=True, label="Download CSV", container=st):
-    # The CSV is built once per table (download buttons are re-created on
-    # every rerun, and writing a large table out each time is slow).
-    fingerprint = (
-        tuple(map(str, table.columns)),
-        len(table),
-        int(pd.util.hash_pandas_object(table, index=True).sum()),
-        index,
-    )
+    # The CSV is only written when the button is clicked (download buttons
+    # are re-created on every rerun, and writing a large table is slow).
     container.download_button(
         label,
-        csv_bytes(fingerprint, table, index),
+        lambda: table.to_csv(index=index).encode("utf-8"),
         file_name=f"{name}.csv",
         mime="text/csv",
         icon=":material/download:",
@@ -854,8 +848,9 @@ def show_outlier_result(df, result, family):
     table.insert(0, score_col, result.score[is_outlier].round(4))
     if family == "per_column":
         flagged = result.flags[is_outlier]
+        names = np.array([str(c) for c in flagged.columns], dtype=object)
         table.insert(1, unused_name("Flagged in", table.columns),
-                     flagged.apply(lambda row: ", ".join(map(str, row.index[row])), axis=1))
+                     [", ".join(names[row]) for row in flagged.to_numpy(dtype=bool)])
     table = table.sort_values(score_col, ascending=False)
     if len(table) > MAX_OUTLIER_ROWS_SHOWN:
         st.caption(f"The {MAX_OUTLIER_ROWS_SHOWN:,} highest-scoring of {len(table):,} outlier rows.")
@@ -868,12 +863,34 @@ def show_outlier_result(df, result, family):
                  label="Download data without outliers", container=d2)
 
 
+TABS = {
+    ":material/table_view: Overview": overview_tab,
+    ":material/functions: Statistics": statistics_tab,
+    ":material/bar_chart: Visualize": visualize_tab,
+    ":material/scatter_plot: Outliers": outliers_tab,
+}
+# keys of the tabs' widgets (download buttons excluded: buttons have no state)
+TAB_WIDGET_PREFIXES = ("stat_", "viz_", "out_")
+
+
+def keep_widget_state():
+    # Streamlit forgets a widget's value when the widget isn't drawn in a run,
+    # which happens to every widget in a closed tab. Re-saving the values at
+    # the start of each run keeps the user's choices when they switch tabs.
+    # (This is why .streamlit/config.toml turns off the log message about
+    # widgets that have both a default and a session-state value.)
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(TAB_WIDGET_PREFIXES):
+            st.session_state[key] = st.session_state[key]
+
+
 def main():
     st.set_page_config(
         page_title="The Automator",
         page_icon=":material/precision_manufacturing:",
         layout="wide",
     )
+    keep_widget_state()
     if not sidebar():
         landing_page()
         return
@@ -885,22 +902,13 @@ def main():
         f"{st.session_state.dataset.lower()} data"
     )
 
-    overview, statistics, visualize, outliers = st.tabs(
-        [
-            ":material/table_view: Overview",
-            ":material/functions: Statistics",
-            ":material/bar_chart: Visualize",
-            ":material/scatter_plot: Outliers",
-        ]
-    )
-    with overview:
-        overview_tab(df, token)
-    with statistics:
-        statistics_tab(df, token)
-    with visualize:
-        visualize_tab(df, token)
-    with outliers:
-        outliers_tab(df, token)
+    # Only the open tab's code runs (on_change="rerun"), so a click in one
+    # tab doesn't recompute the other three.
+    tabs = st.tabs(list(TABS), key="tab", on_change="rerun")
+    for tab, render in zip(tabs, TABS.values()):
+        if tab.open is not False:
+            with tab:
+                render(df, token)
 
 
 if __name__ == "__main__":
