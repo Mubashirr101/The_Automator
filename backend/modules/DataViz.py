@@ -262,7 +262,10 @@ class vizualize:
         plt.show()
 
     def outlier_zscore_viz(self, col1):
-        z_scores = (col1 - col1.mean()) / col1
+        std = col1.std()
+        if pd.isna(std) or std == 0:
+            raise ValueError(f"Can't compute z-scores: {col1.name} has no variation")
+        z_scores = ((col1 - col1.mean()) / std).dropna()
         plt.figure(figsize=(8, 6))
         plt.hist(z_scores, bins=10, color="lightblue", edgecolor="black")
         plt.axvline(2, color="red", linestyle="--", label="Outlier Threshold")

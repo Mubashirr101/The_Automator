@@ -9,6 +9,7 @@
 The Automator is designed to simplify data analysis by automating the entire workflow. From data ingestion and cleaning to building models, making predictions, generating visualizations, and summarizing results, this project aims to handle it all with minimal user intervention.
 
 Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
+
 ---
 
 ### **Key Features**  
@@ -27,10 +28,23 @@ The Automator is the culmination of this learning journey where I'll be getting 
 ---
 
 ### **Tech Stack**  
-- **Backend**: Python, Flask  
-- **Frontend**: (To be decided – potentially React/Angular or even streamlit)  
-- **Data Handling**: Pandas, NumPy, etc ( All the libraries used are listed in the requirements.txt)
-- **Visualization**: Matplotlib, Seaborn, Plotly, etc
+- **App / UI**: Python, Streamlit  
+- **Data Handling**: Pandas, NumPy, verstack (NaN imputation)  
+- **Visualization**: Matplotlib, Seaborn, Plotly, etc  
+- All the libraries used are listed in `requirements.txt`
+
+---
+
+### **Project Structure**  
+```
+backend/
+├── main.py            # Streamlit app (entry point)
+├── modules/
+│   ├── EDA.py         # cleaning + descriptive statistics
+│   ├── DataViz.py     # plotting functions
+│   └── ...            # outlier detection, scaling, encoding, training (in progress)
+└── prototypes/        # early Flask prototype and exploration notebook (not used by the app)
+```
 
 ---
 
@@ -38,10 +52,10 @@ The Automator is the culmination of this learning journey where I'll be getting 
 1. Clone this repository:  
    ```bash
    git clone https://github.com/Mubashirr101/The_Automator
-   cd The-Automator
+   cd The_Automator
    ```
 
-2. Create a virtual environment and install dependencies:  
+2. Create a virtual environment and install dependencies (Python 3.11):  
    ```bash
    python -m venv venv
    venv\Scripts\activate   # For Windows
@@ -51,7 +65,7 @@ The Automator is the culmination of this learning journey where I'll be getting 
 
 3. Run the app:  
    ```bash
-   python app.py
+   streamlit run backend/main.py
    ```
 
 ---
@@ -61,4 +75,4 @@ I plan to scale The Automator to include features like real-time data analysis, 
 
 ---
 
-**NOTE:** This is project is in-development and the above mentioned features are being added gradually.
+**NOTE:** This project is in development and the above mentioned features are being added gradually.
