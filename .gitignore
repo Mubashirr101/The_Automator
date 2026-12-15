@@ -1,6 +1,20 @@
+# Python
 venv/
 .venv/
 __pycache__/
 *.pyc
 *.log
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Editors / OS
 .vscode/
+.idea/
+.DS_Store
+
+# Uploaded datasets: never commit user data
+uploads/
+
+# Streamlit secrets
+.streamlit/secrets.toml

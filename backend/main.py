@@ -173,7 +173,6 @@ class AutomatorApp:
                 ct = self.convert_dict_dtypes(d_stats.central_tendency(df))
                 st.write(f"{ds_type_opt} Metrics:")
                 ct_df = self.choosing_dd(ct, ds_cols, ds_metric)
-                print(ct_df)
                 st.dataframe(ct_df)
 
             elif ds_type_opt == "Variability":
@@ -237,7 +236,6 @@ class AutomatorApp:
         tmp_Data.columns = tmp_Data.columns.str.lower()
         tmp_Data.index = tmp_Data.index.str.lower()
         pre_processed_tmp_Data = self.preprocess_dataframe(tmp_Data)
-        print(pre_processed_tmp_Data)
         # choosing what col
         if ds_cols == "All" and ds_metric == "All":
             ct_df = pre_processed_tmp_Data
