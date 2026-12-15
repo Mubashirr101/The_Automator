@@ -13,21 +13,67 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 ---
 
 ### **Key Features**  
-- 📁 **Upload CSV Files**: Upload a CSV in the sidebar, or try the app with built-in sample data. Comma, semicolon, tab or pipe delimited; UTF-8 or Latin-1/Windows-1252; `1,234`-style numbers are read as numbers.  
+- 📁 **Many Data Sources**: Upload a file (CSV/TSV, Excel with any number of sheets, JSON, Parquet, ZIP, SQLite), open a link (Google Sheets, Google Drive, Dropbox, OneDrive, GitHub, S3 or any web address), call a web API, query a database (PostgreSQL, MySQL, BigQuery, Snowflake), or paste cells from a spreadsheet. Or try the app with built-in sample data. See [Data Sources](#data-sources) below.  
 - 🧹 **Automatic Cleaning**: Pick the columns to fill and a method: **Smart fill** (a machine-learning imputer that predicts each value from the other columns; large files train several columns in parallel) or **Quick fill** (median for numbers and dates, most common value for text; instant). Then switch between the original and cleaned data. Cleaned results are cached on disk (`~/.cache/the_automator/cleaned`, last 20 results; set `AUTOMATOR_CACHE_DIR` to move it), so re-cleaning the same file is instant, even after a restart.  
 - 🌗 **Light and Dark Mode**: Follows your system setting; switch any time in ⋮ menu → Settings. Charts are drawn to match the theme.  
 - 🗂️ **Overview**: Row/column counts, missing values, duplicates, a per-column summary and a data preview.  
 - 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
 - 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  
 - 🎯 **Outlier Detection**: 14 methods: per column (z-score, modified z-score, IQR, Grubbs, generalized ESD) and across columns (robust Mahalanobis, Isolation Forest, LOF, One-Class SVM, kNN, DBSCAN, k-means, Gaussian mixture, PCA). Interactive chart, outlier table, and downloads of the outlier rows or the data without them.  
-- 🤖 **Model Creation**: Pick a column to predict; classification or regression is detected automatically. Five models (logistic/ridge regression, k-nearest neighbours, decision tree, random forest, gradient boosting) are trained and compared against a baseline on held-back test rows. The best one is kept, optionally tuned with cross-validation. See its scores, a confusion matrix / ROC curve or predicted-vs-actual chart, which columns matter most, and whether it overfits. ID, free-text and near-empty columns, and columns that would give the answer away, are left out by default. Predict one row from a form or a whole CSV, and download the predictions or the trained model (joblib).  
+- 🤖 **Model Creation**: Pick a column to predict; classification or regression is detected automatically. Five models (logistic/ridge regression, k-nearest neighbours, decision tree, random forest, gradient boosting) are trained and compared against a baseline on held-back test rows. The best one is kept, optionally tuned with cross-validation. See its scores, a confusion matrix / ROC curve or predicted-vs-actual chart, which columns matter most, and whether it overfits. ID, free-text and near-empty columns, and columns that would give the answer away, are left out by default. Predict one row from a form or a whole file (CSV, Excel, JSON or Parquet), and download the predictions or the trained model (joblib).  
 - 📡 **API Integration**: Load live data from web APIs, and serve your trained models as an API (see below).  
+
+---
+
+### **Data Sources**
+
+**Upload a file** in the sidebar:
+
+| Format | Notes |
+|---|---|
+| CSV, TSV, TXT | Comma, semicolon, tab or pipe delimited; UTF-8 or Latin-1/Windows-1252; `1,234`-style numbers are read as numbers. |
+| Excel (`.xlsx`, `.xlsm`, `.xls`) | Choose the **sheet**, or **All sheets, stacked** to combine sheets that share columns (e.g. one sheet per month) into one table with a `sheet` column. The **header row** is found automatically, skipping titles and notes above the table; you can also pick it yourself, or say there is none. |
+| JSON, JSON lines | A list of records, records under a key such as `data`, or one record per line. Nested fields become columns like `address.city`. |
+| Parquet | Column types (dates, categories) are kept. |
+| ZIP | Choose the file inside (CSV, Excel, JSON or Parquet). |
+| SQLite (`.db`, `.sqlite`) | Choose a table, or write a read-only SQL query. |
+
+**Link**: paste a share link and the app downloads the file behind it.
+- **Google Sheets**: share it as *Anyone with the link can view* (or *File → Share → Publish to web*); every tab can then be chosen like an Excel sheet.
+- **Google Drive, Dropbox, OneDrive / SharePoint**: share links that anyone can open are turned into download links automatically.
+- **GitHub**: the file's page or its raw link. **S3, web servers**: any direct link to a file.
+
+Links can be refreshed like APIs (below), so a Google Sheet that your team keeps updating can be re-analysed with one click, or automatically.
+
+**Database**: connect to **PostgreSQL**, **MySQL / MariaDB**, **Google BigQuery** or **Snowflake**, with the fields or a connection URL. Pick a table, or write a SQL query (e.g. to join or summarise a large table before loading it). At most 100,000 rows are loaded by default (up to 1,000,000). The connection is **read-only**: only single `SELECT` / `WITH` / `SHOW` / `DESCRIBE` / `EXPLAIN` queries are accepted, the session is opened read-only where the database supports it, and every query is rolled back. Still, use a database user that can only read. Passwords stay in the browser session and are never saved, logged or shown in error messages. BigQuery and Snowflake need extra packages: `pip install -r requirements-warehouses.txt`.
+
+To save connections, add them to `.streamlit/secrets.toml` (keep this file out of git). They appear under **Saved connection**, and their passwords are never sent to the browser:
+
+```toml
+[databases.warehouse]
+label = "Sales warehouse"
+type = "postgresql"        # postgresql, mysql, bigquery or snowflake
+host = "db.example.com"
+port = 5432
+database = "sales"
+username = "analyst"
+password = "..."
+schema = "public"          # optional
+
+[databases.reporting]
+label = "Reporting (URL)"
+url = "mysql://analyst:...@reports.example.com/shop"
+```
+
+**Paste**: copy cells from Excel, Google Sheets or a web page and paste them; CSV text and Markdown tables work too.
+
+Like APIs, links and databases are fetched by the app's server from public addresses only. To reach a database or file on your own machine or network (e.g. `localhost`), start the app with `AUTOMATOR_ALLOW_PRIVATE_URLS=1`; this also allows **SQLite (a file on the server)** as a database type.
 
 ---
 
 ### **API Integration**
 
-**Load data from an API.** Click **Load from an API** in the sidebar (or on the start page) and enter the endpoint's URL. Any REST API that returns JSON or CSV works: your shop's orders, payments, CRM contacts, a published Google Sheet, weather, finance or public-data APIs. Three keyless examples are built in to try it out (USGS earthquakes, Open-Meteo weather, GitHub issues).
+**Load data from an API.** Click **API** in the sidebar (or on the start page) and enter the endpoint's URL. Any REST API that returns JSON or CSV works: your shop's orders, payments, CRM contacts, a published Google Sheet, weather, finance or public-data APIs. Three keyless examples are built in to try it out (USGS earthquakes, Open-Meteo weather, GitHub issues).
 
 - **Any JSON shape**: a list of records, records under a key such as `data` or `results` (found automatically, or set "Where the records are"), column-oriented JSON, GeoJSON (points become latitude/longitude), and objects keyed by date or id. Nested fields are flattened into columns like `address.city`.
 - **Authentication**: bearer token, API key in a header or in the URL, or username and password. Secrets are kept only for the browser session: never saved, logged or shown in error messages.
@@ -86,6 +132,8 @@ backend/
 │   ├── DataViz.py     # plotting functions
 │   ├── outlierdetector.py  # outlier detection methods
 │   ├── apiclient.py        # loading data from web APIs (JSON / CSV, auth, pagination)
+│   ├── sources.py          # reading files: Excel sheets, JSON, Parquet, ZIP, SQLite, links, pasted tables
+│   ├── databases.py        # read-only database connections (PostgreSQL, MySQL, BigQuery, Snowflake)
 │   ├── modeltrainer.py     # model creation: feature plan, training, comparison, prediction
 │   ├── scaling.py          # numeric features: fill gaps + standardise / normalise
 │   ├── lblenc.py           # text features: one-hot encoding; target label encoding
@@ -108,6 +156,7 @@ backend/
    venv\Scripts\activate   # For Windows
    source venv/bin/activate  # For macOS/Linux
    pip install -r requirements.txt
+   pip install -r requirements-warehouses.txt   # optional: BigQuery and Snowflake
    ```
 
 3. Run the app:  
@@ -118,7 +167,7 @@ backend/
 ---
 
 ### **Future Scope**  
-I plan to scale The Automator to include features like real-time data analysis, interactive dashboards, and support for multiple file formats. The ultimate goal is to make data analysis accessible to everyone, regardless of their technical expertise.
+I plan to scale The Automator to include features like real-time data analysis, and interactive dashboards. The ultimate goal is to make data analysis accessible to everyone, regardless of their technical expertise.
 
 ---
 

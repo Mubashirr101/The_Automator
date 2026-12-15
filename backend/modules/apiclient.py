@@ -24,10 +24,11 @@ import io
 import ipaddress
 import json
 import os
+import re
 import socket
 import time
 from dataclasses import dataclass, field
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import numpy as np
 import pandas as pd
@@ -114,18 +115,23 @@ def check_url(url):
         raise ApiError("the URL must start with http:// or https://.")
     if not parts.hostname:
         raise ApiError("the URL has no host name.")
+    check_host(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+
+
+def check_host(hostname, port):
+    """Raise ApiError if hostname is a private, local or unknown address (unless allowed)."""
     if private_urls_allowed():
         return
     try:
-        infos = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+        infos = socket.getaddrinfo(hostname, port)
     except socket.gaierror:
-        raise ApiError(f"couldn't find the host {parts.hostname}. Check the URL.") from None
+        raise ApiError(f"couldn't find the host {hostname}. Check the address.") from None
     for info in infos:
         address = ipaddress.ip_address(info[4][0].split("%")[0])
         if not address.is_global or address.is_multicast:
             raise ApiError(
-                f"{parts.hostname} is a private or local address, which isn't allowed. "
-                "To load from an API on your own machine or network, start the app with "
+                f"{hostname} is a private or local address, which isn't allowed. To use a "
+                "service on your own machine or network, start the app with "
                 "AUTOMATOR_ALLOW_PRIVATE_URLS=1."
             )
 
@@ -215,7 +221,7 @@ def _get(session, request, url):
         except Exception:
             detail = ""
         response.close()
-        if request.secret:
+        if len(request.secret) >= 4:  # (a very short one would mangle the text)
             detail = detail.replace(request.secret, "***")
         raise ApiError(_status_message(status, redact(current, request), detail))
     return response, _read(response)
@@ -413,6 +419,33 @@ def _tidy(df):
             if numbers.notna().sum() == values.notna().sum():
                 df[col] = numbers
     return df
+
+
+# ── Downloading a file ───────────────────────────────────────────────────────
+@dataclass
+class Download:
+    content: bytes
+    content_type: str
+    url: str  # after redirects
+    filename: str  # from the server, or the URL
+
+
+def download(url, headers=()):
+    """A file's bytes from a public http(s) URL (same checks and limits as fetch)."""
+    request = ApiRequest(url=url.strip(), headers=tuple(headers))
+    session = _session(request)
+    try:
+        response, content = _get(session, request, request.url)
+    finally:
+        session.close()
+    disposition = response.headers.get("Content-Disposition", "")
+    filename = ""
+    match = re.search(r"filename\*=UTF-8''([^;]+)", disposition) or re.search(r'filename="?([^";]+)"?', disposition)
+    if match:
+        filename = unquote(match.group(1)).strip()
+    if not filename:
+        filename = unquote(urlsplit(response.url or request.url).path.rstrip("/").rsplit("/", 1)[-1])
+    return Download(content, response.headers.get("Content-Type", ""), response.url or request.url, filename)
 
 
 # ── Fetching ─────────────────────────────────────────────────────────────────

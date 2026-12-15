@@ -1,0 +1,4 @@
+# Optional: connect The Automator to cloud data warehouses.
+#   pip install -r requirements-warehouses.txt
+sqlalchemy-bigquery>=1.11   # Google BigQuery
+snowflake-sqlalchemy>=1.6   # Snowflake

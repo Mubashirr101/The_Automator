@@ -5,7 +5,14 @@ streamlit>=1.68.0
 # ── Data ──────────────────────────────────────────────────────────────────────
 pandas>=2.3.1,<2.4          # verstack 4.3.11 requires ~=2.3.1
 numpy>=2.3.1,<2.4           # verstack 4.3.11 requires ~=2.3.1
-pyarrow>=19.0.0
+pyarrow>=19.0.0             # also reads Parquet files
+openpyxl>=3.1.0             # Excel .xlsx / .xlsm
+xlrd>=2.0.1                 # old Excel .xls
+
+# ── Databases (see requirements-warehouses.txt for BigQuery and Snowflake) ───
+SQLAlchemy>=2.0
+psycopg2-binary>=2.9        # PostgreSQL
+PyMySQL>=1.1                # MySQL / MariaDB
 
 # ── Visualisation ─────────────────────────────────────────────────────────────
 matplotlib>=3.9.2,<3.10     # verstack 4.3.11 requires ~=3.9.2

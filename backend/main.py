@@ -1,14 +1,14 @@
 # The Automator: Streamlit app
 #
 # Layout
-#   sidebar  : upload a CSV (or use the sample data), clean it, choose which
+#   sidebar  : load data (a file, a link, an API, a database, pasted cells or
+#              the sample data), clean it, choose which
 #              version of the data (original / cleaned) the tabs analyse
 #   tabs     : Overview | Statistics | Visualize | Outliers | Model
 #
 # Streamlit reruns this script on every interaction, so the data lives in
 # st.session_state and the expensive steps (reading, cleaning, statistics,
 # charts) are cached.
-import csv
 import hashlib
 import io
 import os
@@ -22,7 +22,7 @@ import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.DataViz import vizualize
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
-from modules import apiclient, modeltrainer
+from modules import apiclient, databases, modeltrainer, sources
 
 
 # ── Configuration: statistics ────────────────────────────────────────────────
@@ -190,47 +190,32 @@ PREVIEW_ROWS = 1000
 
 
 # ── Data loading, cleaning and cached computations ───────────────────────────
-@st.cache_data(show_spinner="Reading CSV...")
+@st.cache_data(show_spinner="Reading CSV...", max_entries=8)
 def load_csv(file_bytes):
-    """Read an uploaded CSV, coping with common real-world variations.
+    """CSV text (also used for CSV responses from APIs): see sources.read_delimited."""
+    return sources.read_delimited(file_bytes)
 
-    Cached on the file's contents, so reruns don't re-parse the upload.
-    Handles a UTF-8 BOM or Latin-1 / Windows-1252 text, ; tab and |
-    delimiters, and "1,234"-style thousands separators.
-    """
-    if not file_bytes.strip():
-        raise ValueError("the file is empty.")
-    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            head = file_bytes[:65536].decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    sep = ","
-    try:
-        sep = csv.Sniffer().sniff(head.split("\n", 1)[0], delimiters=",;\t|").delimiter
-    except csv.Error:
-        pass
-    df = pd.read_csv(io.BytesIO(file_bytes), sep=sep, encoding=encoding, low_memory=False)
-    if df.columns.empty:
-        raise ValueError("no columns found.")
-    if df.empty:
-        raise ValueError("the file has column headers but no data rows.")
-    df.columns = [str(c).strip() for c in df.columns]
-    # trailing commas create empty "Unnamed: n" columns
-    empty_unnamed = [c for c in df.columns if c.startswith("Unnamed: ") and df[c].isna().all()]
-    df = df.drop(columns=empty_unnamed)
-    # "95,080" style numbers come in as text: convert columns that are all such numbers
-    number = r"-?\d{1,3}(,\d{3})+(\.\d+)?|-?\d+(\.\d+)?"
-    for col in df.columns[df.dtypes == object]:
-        # check a sample first: ordinary text columns are ruled out cheaply
-        sample = df[col].head(500).dropna().astype(str)
-        if sample.empty or not sample.str.fullmatch(number).all():
-            continue
-        values = df[col].dropna().astype(str)
-        if values.str.fullmatch(number).all():
-            df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", "", regex=False), errors="coerce")
-    return df
+
+@st.cache_data(show_spinner="Reading the file...", max_entries=8)
+def read_file(file_key, name, options, _content):
+    """(DataFrame, note) for a file. Cached on file_key (unique per upload or
+    download) and the reading options, so the bytes aren't hashed on every rerun."""
+    return sources.read(name, _content, dict(options))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def file_info(file_key, name, _content):
+    return sources.inspect(name, _content)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def header_options(file_key, sheet, _content):
+    return sources.header_choices(_content, sheet)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def zip_member(file_key, member, _content):
+    return sources.zip_read(_content, member)
 
 
 # Cleaned data is also saved to disk, so filling the same file with the same
@@ -492,9 +477,224 @@ def clear_dataset():
 
 
 def use_sample(on):
-    st.session_state.use_sample = on
     if on:
-        disconnect_api()
+        set_source({"kind": "sample"})
+    else:
+        clear_source()
+
+
+# ── Where the data comes from ────────────────────────────────────────────────
+# st.session_state.source describes data that isn't an uploaded file:
+#   {"kind": "sample"} | {"kind": "paste", "text"}
+#   {"kind": "api", "request"} | {"kind": "link", "url", "name", "content"}
+#   {"kind": "database", "conn", "table", "sql", "limit", "saved"}
+# The remote kinds (api, link, database) can be fetched again: Refresh,
+# auto-refresh and Edit work the same way for all three. Their status is in
+# source_meta (fetched_at, notes, ...) and source_error.
+REMOTE_KINDS = {"api": ":material/api:", "link": ":material/link:", "database": ":material/database:"}
+SOURCE_ERRORS = (apiclient.ApiError, sources.SourceError, databases.DbError)
+AUTO_REFRESH = {"Off": 0, "Every minute": 60, "Every 5 minutes": 300, "Every 15 minutes": 900, "Every hour": 3600}
+# file types the model's "predict a file" uploader reads (the first sheet / table)
+PREDICT_TYPES = [t for t in sources.UPLOAD_TYPES if t not in ("db", "sqlite", "sqlite3")]
+
+
+def set_source(source, meta=None):
+    st.session_state.source = source
+    st.session_state.source_meta = meta or {}
+    st.session_state.pop("source_error", None)
+    if source["kind"] not in REMOTE_KINDS:
+        st.session_state.pop("source_auto_refresh", None)
+    # empty the file uploader: the new source replaces the uploaded file
+    st.session_state.upload_key = st.session_state.get("upload_key", 0) + 1
+
+
+def clear_source():
+    for key in ("source", "source_meta", "source_error"):
+        st.session_state.pop(key, None)
+
+
+def use_data(source, df, meta, refresh=False):
+    """Make loaded data the current dataset. A refresh keeps the user's
+    choices (and redoes the cleaning) when the columns are the same."""
+    version = st.session_state.get("source_version", 0) + 1
+    st.session_state.source_version = version
+    raw = st.session_state.get("raw_df")
+    same_columns = refresh and raw is not None and list(raw.columns) == list(df.columns)
+    if refresh:
+        st.session_state.source = source
+        st.session_state.source_meta = meta
+        st.session_state.pop("source_error", None)
+    else:
+        set_source(source, meta)
+    file_id = (source["kind"], version, file_options_id(source))
+    if not same_columns:
+        set_dataset(file_id, describe_source(source), df)
+        return
+    # refresh: same columns, so the analysis choices still apply
+    st.session_state.file_id = file_id
+    st.session_state.raw_df = df
+    info = st.session_state.get("clean_info")
+    if st.session_state.get("cleaned_df") is not None and info:
+        columns = tuple(c for c in info["columns"] if c in df.columns and df[c].isna().any())
+        method = CLEAN_METHODS[info["method"]]
+        st.session_state.cleaned_df = clean_data(data_fingerprint(df), method, columns, df) if columns else df.copy()
+
+
+def describe_source(source):
+    kind = source["kind"]
+    if kind == "api":
+        return source["request"].describe()
+    if kind == "link":
+        return source["name"]
+    if kind == "database":
+        what = source["table"] or "SQL query"
+        return f"{what} · {source['conn'].describe()}"
+    if kind == "paste":
+        return "Pasted data"
+    return "Sample sales data"
+
+
+def fetch_source(source):
+    """(DataFrame, meta, source) for a remote source: fetches it (again).
+    Raises one of SOURCE_ERRORS."""
+    kind = source["kind"]
+    if kind == "api":
+        result = apiclient.fetch(source["request"], csv_reader=load_csv)
+        meta = {"fetched_at": result.fetched_at, "pages": result.pages, "notes": result.notes}
+        return result.df, meta, source
+    if kind == "link":
+        name, content, _ = sources.fetch_link(source["url"])
+        source = {**source, "name": name, "content": content}
+        key = ("link", hashlib.sha1(content).hexdigest())
+        df, note = read_file(key, name, file_options(source), content)
+        return df, {"fetched_at": time.time(), "notes": [note] if note else []}, source
+    if kind == "database":
+        started = time.time()
+        df, truncated = databases.run_query(source["conn"], sql=source["sql"], table=source["table"],
+                                            limit=source["limit"])
+        notes = [f"Only the first {source['limit']:,} rows were loaded."] if truncated else []
+        return df, {"fetched_at": started, "notes": notes}, source
+    raise ValueError(f"{kind} data can't be fetched again")
+
+
+def refresh_source():
+    """Fetch the current remote source again. Returns True if the data changed."""
+    source = st.session_state.get("source")
+    if not source or source["kind"] not in REMOTE_KINDS:
+        return False
+    try:
+        df, meta, source = fetch_source(source)
+    except SOURCE_ERRORS as e:
+        st.session_state.source_error = str(e)
+        return False
+    if data_fingerprint(df) == data_fingerprint(st.session_state.raw_df):
+        st.session_state.source_meta.update(fetched_at=meta["fetched_at"], unchanged=True)
+        st.session_state.source = source
+        st.session_state.pop("source_error", None)
+        return False
+    use_data(source, df, meta, refresh=True)
+    return True
+
+
+def local_time(timestamp):
+    try:
+        zone = ZoneInfo(st.context.timezone) if st.context.timezone else None
+    except Exception:
+        zone = None
+    return pd.Timestamp(timestamp, unit="s", tz="UTC").tz_convert(zone).strftime("%H:%M:%S") if zone else \
+        time.strftime("%H:%M:%S", time.localtime(timestamp))
+
+
+def auto_refresh(seconds):
+    @st.fragment(run_every=seconds)
+    def tick():
+        meta = st.session_state.get("source_meta")
+        # the fragment also runs with every app rerun: only fetch when it's due
+        if meta and time.time() - meta.get("fetched_at", 0) >= seconds - 1 and refresh_source():
+            st.rerun()  # the whole app, with the new data
+
+    tick()
+
+
+# ── File options: sheet, header row, file in a ZIP, table in a database ──────
+def file_options(source):
+    """The reading options chosen in the sidebar for a file (as a sorted tuple)."""
+    return tuple(sorted(source.get("options", {}).items()))
+
+
+def file_options_id(source):
+    return file_options(source) if source["kind"] == "link" else ()
+
+
+def reset_file_widgets():
+    for key in [k for k in st.session_state if isinstance(k, str) and k.startswith("src_")]:
+        del st.session_state[key]
+
+
+def sheet_label(sheets):
+    rows = {name: n for name, n, _ in sheets}
+    return lambda name: "All sheets, stacked" if name == sources.ALL_SHEETS else f"{name} ({rows[name]:,} rows)"
+
+
+def file_options_widgets(file_key, name, content):
+    """Show the reading options a file needs; returns them as a dict."""
+    try:
+        info = file_info(file_key, name, content)
+    except SOURCE_ERRORS as e:
+        raise sources.SourceError(str(e)) from None
+    options = {}
+    if info.kind == "zip":
+        members = [m for m, _ in info.members]
+        if len(members) > 1:
+            sizes = dict(info.members)
+            options["member"] = st.selectbox(
+                "File in the ZIP", members, index=members.index(sources.default_member(info.members)),
+                key="src_member", format_func=lambda m: f"{m} ({sizes[m] / 2**20:.1f} MB)"
+                if sizes[m] >= 2**20 else f"{m} ({sizes[m] / 1024:.0f} KB)",
+            )
+        else:
+            options["member"] = members[0]
+        inner_name, inner = zip_member(file_key, options["member"], content)
+        inner_key = (file_key, options["member"])
+        if sources.detect_kind(inner_name, inner) == "excel":
+            options.update(excel_options_widgets(inner_key, inner))
+        return options
+    if info.kind == "excel":
+        return excel_options_widgets(file_key, content)
+    if info.kind == "sqlite":
+        options["table"] = st.selectbox("Table", info.tables, key="src_table")
+        with st.expander("Or write a query"):
+            query = st.text_area("SQL query", key="src_query", height=100,
+                                 placeholder=f"SELECT * FROM {info.tables[0]} WHERE ...",
+                                 help="A single read-only query (SELECT or WITH). Press Ctrl+Enter to run it. "
+                                 "When there is a query, it is used instead of the table.")
+            options["limit"] = int(st.number_input("At most this many rows", 1, databases.MAX_ROW_LIMIT,
+                                                   sources.DEFAULT_ROW_LIMIT, step=10_000, key="src_limit"))
+        if query.strip():
+            options["query"] = query
+    return options
+
+
+def excel_options_widgets(file_key, content):
+    info = file_info(file_key, "file.xlsx", content)
+    options = {}
+    names = [name for name, _, _ in info.sheets]
+    if not names:
+        raise sources.SourceError("the workbook's sheets are all empty.")
+    if len(names) > 1:
+        options["sheet"] = st.selectbox(
+            "Sheet", names + [sources.ALL_SHEETS], key="src_sheet", format_func=sheet_label(info.sheets),
+            help="All sheets, stacked: one table from the sheets that share columns (for example one "
+            'sheet per month), with a "sheet" column saying where each row came from.',
+        )
+    else:
+        options["sheet"] = names[0]
+    choices = dict(header_options(file_key, options["sheet"], content))
+    options["header_row"] = st.selectbox(
+        "Header row", list(choices), key="src_header", format_func=choices.get,
+        help="The row with the column names. Rows above it (titles, notes) are skipped.",
+    )
+    return options
 
 
 # ── Loading data from an API ─────────────────────────────────────────────────
@@ -513,7 +713,6 @@ API_EXAMPLES = {
         "max_pages": 5,
     },
 }
-AUTO_REFRESH = {"Off": 0, "Every minute": 60, "Every 5 minutes": 300, "Every 15 minutes": 900, "Every hour": 3600}
 # dialog widget key -> ApiRequest field
 API_FORM = {
     "api_url": "url", "api_method": "method", "api_auth": "auth", "api_auth_name": "auth_name",
@@ -525,14 +724,23 @@ API_FORM = {
 API_DEFAULTS = apiclient.ApiRequest(url="")
 
 
-def saved_apis():
-    """APIs saved in .streamlit/secrets.toml under [apis.<name>] (keys as ApiRequest)."""
+def saved_section(name):
+    """Entries saved in .streamlit/secrets.toml under [<name>.<entry>], by label."""
     try:
-        section = st.secrets.get("apis", {})
-        return {str(cfg.get("label", name)): {k: v for k, v in cfg.items() if k != "label"}
-                for name, cfg in section.items()}
+        section = st.secrets.get(name, {})
+        return {str(cfg.get("label", entry)): {k: v for k, v in cfg.items() if k != "label"}
+                for entry, cfg in section.items()}
     except Exception:  # no secrets file
         return {}
+
+
+def saved_apis():
+    return saved_section("apis")
+
+
+def current_source(kind):
+    source = st.session_state.get("source")
+    return source if source and source["kind"] == kind else None
 
 
 def fill_api_form(values):
@@ -547,8 +755,8 @@ def fill_api_form(values):
 
 def prepare_api_form():
     # opening the dialog: show the current request, if there is one
-    request = st.session_state.get("api_request")
-    fill_api_form(vars(request) if request is not None else {})
+    source = current_source("api")
+    fill_api_form(vars(source["request"]) if source else {})
     st.session_state.pop("api_preset", None)
 
 
@@ -574,6 +782,25 @@ def form_request():
     for name in ("page_start", "page_size", "max_pages"):
         values[name] = int(values[name])
     return apiclient.ApiRequest(headers=tuple(headers), **values)
+
+
+def server_fetch_caption():
+    if not apiclient.private_urls_allowed():
+        st.caption("Data is fetched by the app's server, from public addresses only.")
+
+
+def load_remote(source):
+    """Fetch a new remote source from a dialog; closes the dialog on success."""
+    try:
+        with st.spinner("Loading..."):
+            df, meta, source = fetch_source(source)
+    except SOURCE_ERRORS as e:
+        st.error(f"Couldn't load the data: {e}", icon=":material/error:")
+        return
+    if source["kind"] == "link":
+        reset_file_widgets()
+    use_data(source, df, meta)
+    st.rerun()  # closes the dialog
 
 
 @st.dialog("Load data from an API", width="large")
@@ -641,148 +868,396 @@ def api_dialog():
     if st.button("Load data", type="primary", icon=":material/download:"):
         try:
             request = form_request()
-            with st.spinner("Fetching..."):
-                result = apiclient.fetch(request, csv_reader=load_csv)
         except apiclient.ApiError as e:
             st.error(f"Couldn't load the data: {e}", icon=":material/error:")
             return
-        use_api_result(request, result)
-        st.rerun()  # closes the dialog
+        load_remote({"kind": "api", "request": request})
+    server_fetch_caption()
+
+
+# ── Loading a file from a link ───────────────────────────────────────────────
+def prepare_link_form():
+    source = current_source("link")
+    st.session_state.link_url = source["url"] if source else ""
+
+
+@st.dialog("Load a file from a link", width="large")
+def link_dialog():
+    st.text_input(
+        "Link", key="link_url", placeholder="https://docs.google.com/spreadsheets/d/...",
+        help="A Google Sheets, Google Drive, Dropbox, OneDrive or GitHub share link, or a direct "
+        "link to a CSV, Excel, JSON, Parquet or ZIP file (for example on S3 or a web server).",
+    )
+    st.caption(
+        "**Google Sheets**: share it as *Anyone with the link can view*; every tab can be chosen after "
+        "loading. **Dropbox, OneDrive, Google Drive**: use the share link. **GitHub**: the file's page "
+        "or its raw link."
+    )
+    if st.button("Load data", type="primary", icon=":material/download:"):
+        url = st.session_state.link_url.strip()
+        if not url:
+            st.error("Couldn't load the data: enter a link.", icon=":material/error:")
+            return
+        if "://" not in url:
+            url = "https://" + url
+        load_remote({"kind": "link", "url": url, "name": "", "content": b"", "options": {}})
+    server_fetch_caption()
+
+
+# ── Loading from a database ──────────────────────────────────────────────────
+DB_FIELDS = {  # widget key -> DbConnection field
+    "db_kind": "kind", "db_host": "host", "db_port": "port", "db_database": "database",
+    "db_username": "username", "db_password": "password", "db_schema": "schema",
+    "db_account": "account", "db_warehouse": "warehouse", "db_role": "role", "db_project": "project",
+    "db_url": "url",
+}
+DB_DIALOG_KEYS = ("db_tables", "db_connected", "db_credentials")
+
+
+def saved_databases():
+    """Connections saved in .streamlit/secrets.toml under [databases.<name>]."""
+    saved = {}
+    for label, cfg in saved_section("databases").items():
+        cfg = dict(cfg)
+        cfg["kind"] = cfg.pop("type", None) or cfg.get("kind") or ("url" if cfg.get("url") else "postgresql")
+        try:
+            saved[label] = databases.DbConnection(
+                **{k: v for k, v in cfg.items() if k in databases.DbConnection.__dataclass_fields__})
+        except TypeError:
+            continue
+    return saved
+
+
+def db_kinds():
+    kinds = list(databases.DB_TYPES)
     if not apiclient.private_urls_allowed():
-        st.caption("Data is fetched by the app's server, from public addresses only.")
+        kinds.remove("sqlite")  # a file on the server: only for people running the app themselves
+    return kinds
 
 
-def use_api_result(request, result, refresh=False):
-    """Make fetched data the current dataset. A refresh keeps the user's
-    choices (and redoes the cleaning) when the columns are the same."""
-    version = st.session_state.get("api_version", 0) + 1
-    st.session_state.api_version = version
-    st.session_state.api_request = request
-    st.session_state.api_meta = {
-        "fetched_at": result.fetched_at, "pages": result.pages, "n_bytes": result.n_bytes,
-        "records_path": result.records_path, "notes": result.notes, "seconds": result.seconds,
-    }
-    st.session_state.pop("api_error", None)
-    df = result.df
-    raw = st.session_state.get("raw_df")
-    same_columns = refresh and raw is not None and list(raw.columns) == list(df.columns)
-    if not same_columns:
-        set_dataset(("api", version), request.describe(), df)
-        st.session_state.use_sample = False
-        st.session_state.upload_key = st.session_state.get("upload_key", 0) + 1
-        return
-    # refresh: same columns, so the analysis choices still apply
-    st.session_state.file_id = ("api", version)
-    st.session_state.raw_df = df
-    info = st.session_state.get("clean_info")
-    if st.session_state.get("cleaned_df") is not None and info:
-        columns = tuple(c for c in info["columns"] if c in df.columns and df[c].isna().any())
-        method = CLEAN_METHODS[info["method"]]
-        st.session_state.cleaned_df = clean_data(data_fingerprint(df), method, columns, df) if columns else df.copy()
-
-
-def refresh_api():
-    """Fetch the current request again. Returns True if the data changed."""
-    request = st.session_state.get("api_request")
-    if request is None:
-        return False
-    try:
-        result = apiclient.fetch(request, csv_reader=load_csv)
-    except apiclient.ApiError as e:
-        st.session_state.api_error = str(e)
-        return False
-    if data_fingerprint(result.df) == data_fingerprint(st.session_state.raw_df):
-        st.session_state.api_meta.update(fetched_at=result.fetched_at, unchanged=True)
-        st.session_state.pop("api_error", None)
-        return False
-    use_api_result(request, result, refresh=True)
-    return True
-
-
-def disconnect_api():
-    for key in ("api_request", "api_meta", "api_error"):
+def prepare_db_form():
+    for key in DB_DIALOG_KEYS + ("db_saved",):
         st.session_state.pop(key, None)
+    source = current_source("database")
+    conn = source["conn"] if source else databases.DbConnection(kind="postgresql")
+    if source and source.get("saved"):
+        st.session_state.db_saved = source["saved"]
+    else:
+        for key, field_name in DB_FIELDS.items():
+            st.session_state[key] = getattr(conn, field_name) or ("" if field_name != "port" else 0)
+        if not st.session_state.db_port:
+            st.session_state.db_port = databases.DB_TYPES.get(conn.kind, {}).get("port", 0)
+        st.session_state.db_use_url = bool(conn.url)
+        if conn.credentials_json:
+            st.session_state.db_credentials = conn.credentials_json
+    if source:  # editing: reconnect, so the tables can be chosen straight away
+        try:
+            st.session_state.db_tables = databases.list_tables(conn)
+            st.session_state.db_connected = conn
+        except SOURCE_ERRORS:
+            pass  # the dialog shows the details and the Connect button
+    st.session_state.db_mode = "Query" if source and source["sql"] else "Table"
+    st.session_state.db_sql = source["sql"] if source else ""
+    st.session_state.db_limit = source["limit"] if source else sources.DEFAULT_ROW_LIMIT
+    st.session_state.pop("db_pick", None)
+    if source and source["table"]:
+        st.session_state.db_pick = source["table"]
 
 
-def local_time(timestamp):
-    try:
-        zone = ZoneInfo(st.context.timezone) if st.context.timezone else None
-    except Exception:
-        zone = None
-    return pd.Timestamp(timestamp, unit="s", tz="UTC").tz_convert(zone).strftime("%H:%M:%S") if zone else \
-        time.strftime("%H:%M:%S", time.localtime(timestamp))
+def db_kind_changed():
+    st.session_state.db_port = databases.DB_TYPES[st.session_state.db_kind]["port"]
+    db_forget_tables()
 
 
-def api_panel():
-    request = st.session_state.api_request
-    meta = st.session_state.api_meta
+def db_forget_tables():
+    st.session_state.pop("db_tables", None)
+    st.session_state.pop("db_connected", None)
+
+
+def form_connection():
+    saved = st.session_state.get("db_saved")
+    if saved:
+        conn = saved_databases().get(saved)
+        if conn is None:
+            raise databases.DbError(f'there is no saved connection called "{saved}".')
+        return conn
+    values = {field_name: st.session_state.get(key, "") for key, field_name in DB_FIELDS.items()}
+    if st.session_state.get("db_use_url"):
+        if not values["url"].strip():
+            raise databases.DbError("enter the connection URL.")
+        return databases.DbConnection(kind="url", url=values["url"].strip())
+    values["url"] = ""
+    values["port"] = int(values["port"] or 0)
+    values = {k: v.strip() if isinstance(v, str) and k != "password" else v for k, v in values.items()}
+    conn = databases.DbConnection(credentials_json=st.session_state.get("db_credentials", ""), **values)
+    needed = {"postgresql": ["host", "database", "username"], "mysql": ["host", "database", "username"],
+              "sqlite": ["database"], "bigquery": ["project"], "snowflake": ["account", "username", "database"]}
+    missing = [name for name in needed.get(conn.kind, []) if not getattr(conn, name)]
+    if missing:
+        raise databases.DbError("fill in: " + ", ".join(m.replace("database", "database name") for m in missing) + ".")
+    return conn
+
+
+def connection_fields():
+    kind = st.selectbox("Database", db_kinds(), key="db_kind", on_change=db_kind_changed,
+                        format_func=lambda k: databases.DB_TYPES[k]["label"])
+    use_url = st.toggle("Use a connection URL", key="db_use_url", on_change=db_forget_tables,
+                        help="One SQLAlchemy URL instead of the fields, e.g. "
+                        "postgresql://user:password@host:5432/dbname")
+    if use_url:
+        st.text_input("Connection URL", key="db_url", type="password", on_change=db_forget_tables,
+                      placeholder="postgresql://user:password@host:5432/dbname")
+        return
+    if kind in ("postgresql", "mysql"):
+        c1, c2 = st.columns([3, 1])
+        c1.text_input("Host", key="db_host", placeholder="db.example.com", on_change=db_forget_tables)
+        c2.number_input("Port", 1, 65535, key="db_port", on_change=db_forget_tables)
+        c1, c2 = st.columns(2)
+        c1.text_input("Database name", key="db_database", on_change=db_forget_tables)
+        c2.text_input("Schema", key="db_schema", placeholder="All schemas" if kind == "postgresql" else "",
+                      on_change=db_forget_tables, help="Optional: only list this schema's tables.")
+        c1.text_input("Username", key="db_username", on_change=db_forget_tables)
+        c2.text_input("Password", key="db_password", type="password", on_change=db_forget_tables)
+    elif kind == "sqlite":
+        st.text_input("Path of the database file on the server", key="db_database", on_change=db_forget_tables,
+                      placeholder="/data/shop.sqlite",
+                      help="To analyse a SQLite file on your computer, upload it in the sidebar instead.")
+    elif kind == "bigquery":
+        c1, c2 = st.columns(2)
+        c1.text_input("Project ID", key="db_project", on_change=db_forget_tables)
+        c2.text_input("Dataset", key="db_database", on_change=db_forget_tables,
+                      help="Optional: only list this dataset's tables.")
+        key_file = st.file_uploader("Service account key (JSON)", type="json", key="db_key_file",
+                                    help="Leave empty to use the server's default Google credentials.")
+        if key_file is not None:
+            st.session_state.db_credentials = key_file.getvalue().decode("utf-8", "replace")
+        elif st.session_state.get("db_credentials"):
+            st.caption("Using the key file you gave earlier.")
+    elif kind == "snowflake":
+        c1, c2 = st.columns(2)
+        c1.text_input("Account", key="db_account", placeholder="xy12345.eu-west-1", on_change=db_forget_tables)
+        c2.text_input("Warehouse", key="db_warehouse", on_change=db_forget_tables)
+        c1.text_input("Database", key="db_database", on_change=db_forget_tables)
+        c2.text_input("Schema", key="db_schema", on_change=db_forget_tables)
+        c1.text_input("Username", key="db_username", on_change=db_forget_tables)
+        c2.text_input("Password", key="db_password", type="password", on_change=db_forget_tables)
+        st.text_input("Role", key="db_role", on_change=db_forget_tables, placeholder="Optional")
+    if databases.DB_TYPES[kind]["package"] and kind in ("bigquery", "snowflake"):
+        st.caption(f"Needs the {databases.DB_TYPES[kind]['package']} package on the server "
+                   "(pip install -r requirements-warehouses.txt).")
+
+
+@st.dialog("Load data from a database", width="large")
+def database_dialog():
+    saved = saved_databases()
+    if saved:
+        st.selectbox("Saved connection", list(saved), index=None, key="db_saved", on_change=db_forget_tables,
+                     placeholder="Choose one, or fill in the details below",
+                     help="Saved in the [databases] section of .streamlit/secrets.toml (see the README).")
+    if not st.session_state.get("db_saved"):
+        connection_fields()
+
+    if st.session_state.get("db_tables") is None:
+        if st.button("Connect", type="primary", icon=":material/power:"):
+            try:
+                with st.spinner("Connecting..."):
+                    conn = form_connection()
+                    st.session_state.db_tables = databases.list_tables(conn)
+                st.session_state.db_connected = conn
+            except SOURCE_ERRORS as e:
+                st.error(f"Couldn't connect: {e}", icon=":material/error:")
+                return
+            st.rerun(scope="fragment")
+        st.caption("Read-only: the app only runs queries that read data, and undoes anything else.")
+        return
+
+    conn = st.session_state.db_connected
+    tables = st.session_state.db_tables
+    st.success(f"Connected to {conn.describe()}: {len(tables):,} tables and views.", icon=":material/check_circle:")
+    mode = st.segmented_control("Load", ["Table", "Query"], key="db_mode", required=True)
+    table, sql = "", ""
+    if mode == "Table":
+        if not tables:
+            st.info("No tables found: write a query instead.", icon=":material/info:")
+        if st.session_state.get("db_pick") not in tables:
+            st.session_state.pop("db_pick", None)
+        table = st.selectbox("Table", tables, key="db_pick") or ""
+    else:
+        sql = st.text_area("SQL query", key="db_sql", height=140,
+                           placeholder="SELECT region, SUM(amount) AS sales\nFROM orders\nGROUP BY region",
+                           help="One read-only query: SELECT, WITH, SHOW, DESCRIBE or EXPLAIN.")
+    limit = st.number_input("At most this many rows", 1, databases.MAX_ROW_LIMIT, step=10_000, key="db_limit",
+                            help="Rows beyond this aren't loaded. Large tables are best summarised with a query.")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        load = st.button("Load data", type="primary", icon=":material/download:", disabled=not (table or sql.strip()))
+        st.button("Change connection", icon=":material/edit:", type="tertiary", on_click=db_forget_tables)
+    if load:
+        load_remote({"kind": "database", "conn": conn, "table": table if mode == "Table" else "",
+                     "sql": sql if mode == "Query" else "", "limit": int(limit),
+                     "saved": st.session_state.get("db_saved")})
+
+
+# ── Pasting a table ──────────────────────────────────────────────────────────
+def prepare_paste_form():
+    source = current_source("paste")
+    st.session_state.paste_text = source["text"] if source else ""
+
+
+@st.dialog("Paste a table", width="large")
+def paste_dialog():
+    text = st.text_area(
+        "Table", key="paste_text", height=260,
+        placeholder="Copy cells from Excel, Google Sheets or a web page and paste them here.\n\n"
+        "CSV text and Markdown tables work too.",
+        help="The first line must be the column names.",
+    )
+    if st.button("Use this data", type="primary", icon=":material/check:", disabled=not text.strip()):
+        try:
+            df = sources.normalise(sources.read_pasted(text))
+        except (sources.SourceError, ValueError) as e:
+            st.error(f"Couldn't read the table: {e}", icon=":material/error:")
+            return
+        use_data({"kind": "paste", "text": text}, df, {})
+        st.rerun()
+
+
+# ── The sidebar's data section ───────────────────────────────────────────────
+SOURCE_BUTTONS = {  # kind -> (label, icon, prepare, dialog)
+    "link": ("Link", ":material/link:", prepare_link_form, link_dialog),
+    "api": ("API", ":material/api:", prepare_api_form, api_dialog),
+    "database": ("Database", ":material/database:", prepare_db_form, database_dialog),
+    "paste": ("Paste", ":material/content_paste:", prepare_paste_form, paste_dialog),
+}
+SOURCE_HELP = {
+    "link": "A Google Sheet, or a file on Google Drive, Dropbox, OneDrive, GitHub or the web.",
+    "api": "Live data from a web API that returns JSON or CSV.",
+    "database": "A table or query from PostgreSQL, MySQL, BigQuery or Snowflake.",
+    "paste": "Cells copied from a spreadsheet or a web page.",
+}
+
+
+def source_buttons(key_prefix=""):
+    """The Link / API / Database / Paste buttons, two per row. Opens the chosen dialog."""
+    chosen = None
+    kinds = list(SOURCE_BUTTONS)
+    for row in (kinds[:2], kinds[2:]):
+        for col, kind in zip(st.columns(2), row):
+            label, icon, prepare, _ = SOURCE_BUTTONS[kind]
+            if col.button(label, icon=icon, on_click=prepare, key=f"{key_prefix}open_{kind}",
+                          width="stretch", help=SOURCE_HELP[kind]):
+                chosen = kind
+    if chosen:
+        SOURCE_BUTTONS[chosen][3]()
+
+
+def remote_panel(source):
+    meta = st.session_state.get("source_meta", {})
+    kind = source["kind"]
     with st.container(border=True):
-        st.markdown(f":material/api: **{request.describe()}**")
+        st.markdown(f"{REMOTE_KINDS[kind]} **{describe_source(source)}**")
+        if kind == "link":
+            st.caption(source["url"] if len(source["url"]) <= 60 else source["url"][:57] + "...")
+            show_file_options(source)
         rows = len(st.session_state.raw_df)
-        pages = f" from {meta['pages']} pages" if meta["pages"] > 1 else ""
-        st.caption(f"{rows:,} rows{pages} · fetched at {local_time(meta['fetched_at'])}"
-                   + (" · no new data" if meta.get("unchanged") else ""))
-        for note in meta["notes"]:
+        pages = f" from {meta['pages']} pages" if meta.get("pages", 1) > 1 else ""
+        if meta.get("fetched_at"):
+            st.caption(f"{rows:,} rows{pages} · loaded at {local_time(meta['fetched_at'])}"
+                       + (" · no new data" if meta.get("unchanged") else ""))
+        for note in meta.get("notes", []):
             st.caption(note)
-        st.button("Refresh now", icon=":material/refresh:", on_click=refresh_api, width="stretch")
+        st.button("Refresh now", icon=":material/refresh:", on_click=refresh_source, width="stretch")
         interval = AUTO_REFRESH[st.selectbox(
-            "Auto-refresh", list(AUTO_REFRESH), key="api_auto_refresh",
-            help="Fetch the data again on a schedule while this page is open. Charts, statistics "
+            "Auto-refresh", list(AUTO_REFRESH), key="source_auto_refresh",
+            help="Load the data again on a schedule while this page is open. Charts, statistics "
             "and cleaning update; your choices are kept when the columns stay the same.",
         )]
-        st.button("Disconnect", icon=":material/link_off:", on_click=disconnect_api, type="tertiary")
-    if st.session_state.get("api_error"):
-        st.warning(f"The last refresh failed, so this is the earlier data: {st.session_state.api_error}",
+        label, _, prepare, dialog = SOURCE_BUTTONS[kind]
+        c1, c2 = st.columns(2)
+        if c1.button("Edit", icon=":material/edit:", on_click=prepare, type="tertiary", key="edit_source"):
+            dialog()
+        c2.button("Disconnect", icon=":material/link_off:", on_click=clear_source, type="tertiary")
+    if st.session_state.get("source_error"):
+        st.warning(f"The last refresh failed, so this is the earlier data: {st.session_state.source_error}",
                    icon=":material/warning:")
     if interval:
         auto_refresh(interval)
 
 
-def auto_refresh(seconds):
-    @st.fragment(run_every=seconds)
-    def tick():
-        meta = st.session_state.get("api_meta")
-        # the fragment also runs with every app rerun: only fetch when it's due
-        if meta and time.time() - meta["fetched_at"] >= seconds - 1 and refresh_api():
-            st.rerun()  # the whole app, with the new data
+def show_file_options(source):
+    """Sheet / header row / ZIP member widgets for a file from a link; re-reads it when they change."""
+    key = ("link", hashlib.sha1(source["content"]).hexdigest())
+    try:
+        options = file_options_widgets(key, source["name"], source["content"])
+    except SOURCE_ERRORS as e:
+        st.error(f"Couldn't read the file: {e}", icon=":material/error:")
+        return
+    if options == source.get("options", {}) and st.session_state.get("file_id", (None,))[0] == "link":
+        return
+    try:
+        df, note = read_file(key, source["name"], tuple(sorted(options.items())), source["content"])
+    except SOURCE_ERRORS as e:
+        st.error(f"Couldn't read the file with these settings: {e}", icon=":material/error:")
+        return
+    source = {**source, "options": options}
+    meta = {**st.session_state.get("source_meta", {}), "notes": [note] if note else []}
+    use_data(source, df, meta, refresh=False)
+    st.rerun()
 
-    tick()
+
+def upload_panel(upload):
+    """Reading options for an uploaded file, then the data. Returns False if it can't be read."""
+    if st.session_state.get("src_file") != upload.file_id:
+        reset_file_widgets()  # a new file: its sheets, tables, ... are different
+        st.session_state.src_file = upload.file_id
+    content = upload.getvalue()
+    try:
+        options = file_options_widgets(upload.file_id, upload.name, content)
+        file_id = (upload.file_id, tuple(sorted(options.items())))
+        if st.session_state.get("file_id") != file_id:
+            df, note = read_file(upload.file_id, upload.name, file_id[1], content)
+            set_dataset(file_id, upload.name, df)
+            st.session_state.file_note = note
+    except SOURCE_ERRORS as e:
+        clear_dataset()
+        st.error(f"Couldn't read this file: {e}", icon=":material/error:")
+        return False
+    if st.session_state.get("file_note"):
+        st.caption(st.session_state.file_note)
+    return True
 
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 def sidebar():
-    """Upload / sample, cleaning and dataset choice. Returns True when data is loaded."""
+    """Data source, cleaning and dataset choice. Returns True when data is loaded."""
     with st.sidebar:
         st.title(":material/precision_manufacturing: The Automator", anchor=False)
-        st.caption("Upload a CSV, clean it, explore it, and train models on it.")
+        st.caption("Load data, clean it, explore it, and train models on it.")
 
-        # the key changes to empty the uploader when data is loaded from an API
-        csv_file = st.file_uploader(
-            "Upload a CSV file", type="csv", key=f"upload_{st.session_state.get('upload_key', 0)}"
+        # the key changes to empty the uploader when data comes from elsewhere
+        upload = st.file_uploader(
+            "Upload a file", type=sources.UPLOAD_TYPES, key=f"upload_{st.session_state.get('upload_key', 0)}",
+            help="CSV or TSV, Excel (every sheet), JSON or JSON lines, Parquet, a ZIP with one of "
+            "these in it, or a SQLite database.",
         )
-        connected = st.session_state.get("api_request") is not None
-        if st.button(
-            "Edit API request" if connected and csv_file is None else "Load from an API",
-            icon=":material/api:",
-            on_click=prepare_api_form,
-        ):
-            api_dialog()
+        st.caption("Or load data from")
+        source_buttons()
 
-        if csv_file is not None:
-            st.session_state.use_sample = False
-            disconnect_api()
-            file_id = getattr(csv_file, "file_id", None) or (csv_file.name, csv_file.size)
-            if st.session_state.get("file_id") != file_id:
-                try:
-                    df = load_csv(csv_file.getvalue())
-                except Exception as e:
-                    clear_dataset()
-                    st.error(f"Couldn't read this file as a CSV: {e}")
-                    return False
-                set_dataset(file_id, csv_file.name, df)
-        elif connected:
-            api_panel()
-        elif st.session_state.get("use_sample"):
+        source = st.session_state.get("source")
+        if upload is not None:
+            if source:
+                clear_source()
+            if not upload_panel(upload):
+                return False
+        elif source and source["kind"] in REMOTE_KINDS:
+            remote_panel(source)
+            if st.session_state.get("raw_df") is None:
+                return False
+        elif source and source["kind"] == "paste":
+            if st.session_state.get("file_id", (None,))[0] != "paste":
+                use_data(source, sources.normalise(sources.read_pasted(source["text"])), {})
+            st.info(f"Using pasted data ({len(st.session_state.raw_df):,} rows).", icon=":material/content_paste:")
+            st.button("Close pasted data", on_click=clear_source, icon=":material/close:")
+        elif source and source["kind"] == "sample":
             if st.session_state.get("file_id") != "sample":
                 set_dataset("sample", "Sample sales data", sample_dataset())
             st.info("Using the sample dataset.", icon=":material/science:")
@@ -894,11 +1369,12 @@ def current_data():
 # ── Pages ────────────────────────────────────────────────────────────────────
 def landing_page():
     st.title("The Automator", anchor=False)
-    st.markdown("##### Upload a CSV and get statistics, charts and predictive models in seconds, without writing code.")
+    st.markdown("##### Load your data and get statistics, charts and predictive models in seconds, without writing code.")
     st.write("")
 
     steps = [
-        (":material/upload_file:", "1. Upload", "Add a CSV file in the sidebar."),
+        (":material/upload_file:", "1. Load", "Upload a CSV, Excel, JSON or Parquet file, or connect a Google "
+         "Sheet, an API or a database."),
         (":material/auto_fix_high:", "2. Clean", "Fill in missing values automatically with a machine-learning imputer."),
         (":material/insights:", "3. Explore", "Browse an overview, 7 kinds of statistics, 26 charts and 14 outlier detection methods."),
         (":material/model_training:", "4. Predict", "Train and compare machine-learning models, then predict new rows."),
@@ -910,17 +1386,20 @@ def landing_page():
             st.caption(text)
 
     st.write("")
-    st.button(
-        "Try it with sample data",
-        type="primary",
-        icon=":material/science:",
-        on_click=use_sample,
-        args=(True,),
-    )
-    st.caption("A small made-up sales dataset, with a few missing values to clean.")
-    if st.button("Load data from an API", icon=":material/api:", on_click=prepare_api_form, key="landing_api"):
-        api_dialog()
-    st.caption("Live data from a web API (JSON or CSV): try earthquakes, weather or GitHub issues.")
+    left, _ = st.columns([2, 3])
+    with left:
+        st.button(
+            "Try it with sample data",
+            type="primary",
+            icon=":material/science:",
+            on_click=use_sample,
+            args=(True,),
+        )
+        st.caption("A small made-up sales dataset, with a few missing values to clean.")
+        st.write("")
+        st.markdown("**Or load your own data from**")
+        source_buttons(key_prefix="landing_")
+        st.caption("Or upload a file in the sidebar: CSV, TSV, Excel (any sheet), JSON, Parquet, ZIP or SQLite.")
 
 
 def overview_tab(df, token):
@@ -1577,16 +2056,16 @@ def prediction_panel(result, run_id):
 
     st.markdown("**Predict a file**")
     upload = st.file_uploader(
-        "CSV with the feature columns", type="csv", key=f"predict_upload_{run_id}",
+        "File with the feature columns", type=PREDICT_TYPES, key=f"predict_upload_{run_id}",
         help="Rows to predict, with the same column names as the training data. "
         "Other columns are kept as they are.",
     )
     if upload is None:
         return
     try:
-        new = load_csv(upload.getvalue())
+        new, _ = read_file(upload.file_id, upload.name, (), upload.getvalue())
     except Exception as e:
-        st.error(f"Couldn't read this file as a CSV: {e}", icon=":material/error:")
+        st.error(f"Couldn't read this file: {e}", icon=":material/error:")
         return
     missing = modeltrainer.missing_columns(result, new)
     if len(missing) == len(result.plan):
