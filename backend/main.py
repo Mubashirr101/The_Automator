@@ -8,6 +8,7 @@
 # Streamlit reruns this script on every interaction, so the data lives in
 # st.session_state and the expensive steps (reading, cleaning, statistics,
 # charts) are cached.
+import csv
 import io
 
 import numpy as np
@@ -15,6 +16,7 @@ import pandas as pd
 import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.DataViz import vizualize
+from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
 
 
 # ── Configuration: statistics ────────────────────────────────────────────────
@@ -184,8 +186,40 @@ PREVIEW_ROWS = 1000
 # ── Data loading, cleaning and cached computations ───────────────────────────
 @st.cache_data(show_spinner="Reading CSV...")
 def load_csv(file_bytes):
-    # Cached on the file's contents, so reruns don't re-parse the upload
-    return pd.read_csv(io.BytesIO(file_bytes), low_memory=False)
+    """Read an uploaded CSV, coping with common real-world variations.
+
+    Cached on the file's contents, so reruns don't re-parse the upload.
+    Handles a UTF-8 BOM or Latin-1 / Windows-1252 text, ; tab and |
+    delimiters, and "1,234"-style thousands separators.
+    """
+    if not file_bytes.strip():
+        raise ValueError("the file is empty.")
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            head = file_bytes[:65536].decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    sep = ","
+    try:
+        sep = csv.Sniffer().sniff(head.split("\n", 1)[0], delimiters=",;\t|").delimiter
+    except csv.Error:
+        pass
+    df = pd.read_csv(io.BytesIO(file_bytes), sep=sep, encoding=encoding, low_memory=False)
+    if df.columns.empty:
+        raise ValueError("no columns found.")
+    if df.empty:
+        raise ValueError("the file has column headers but no data rows.")
+    df.columns = [str(c).strip() for c in df.columns]
+    # trailing commas create empty "Unnamed: n" columns
+    empty_unnamed = [c for c in df.columns if c.startswith("Unnamed: ") and df[c].isna().all()]
+    df = df.drop(columns=empty_unnamed)
+    # "95,080" style numbers come in as text: convert columns that are all such numbers
+    for col in df.columns[df.dtypes == object]:
+        values = df[col].dropna().astype(str)
+        if len(values) and values.str.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?|-?\d+(\.\d+)?").all():
+            df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", "", regex=False), errors="coerce")
+    return df
 
 
 @st.cache_data(show_spinner=False)
@@ -260,6 +294,11 @@ def render_chart(token, func_name, columns, _df):
     """Returns ("image", png bytes), ("plotly", figure) or ("error", message)."""
     import matplotlib.pyplot as plt
 
+    numeric = _df.select_dtypes(include="number")
+    if np.isinf(numeric.to_numpy(dtype=float, na_value=np.nan)).any():
+        # infinite values can't be drawn: treat them as missing
+        _df = _df.copy()
+        _df[numeric.columns] = numeric.replace([np.inf, -np.inf], np.nan)
     try:
         fig = getattr(vizualize(), func_name)(_df, *columns)
     except Exception as e:  # shown as a message instead of crashing the app
@@ -270,6 +309,15 @@ def render_chart(token, func_name, columns, _df):
         plt.close(fig)
         return "image", buf.getvalue()
     return "plotly", fig
+
+
+@st.cache_data(show_spinner="Detecting outliers...", max_entries=32)
+def detect_outliers(token, method, columns, params, _df):
+    """Returns ("ok", OutlierResult) or ("error", message)."""
+    try:
+        return "ok", OutlierDetector(_df).detect(method, columns, **dict(params))
+    except Exception as e:  # shown as a message instead of crashing the app
+        return "error", str(e) or type(e).__name__
 
 
 def column_options(df, kind):
@@ -333,10 +381,23 @@ def rounded(table, digits=4):
     return table.round({c: digits for c in floats}) if len(floats) else table
 
 
-def download_csv(table, name, key, index=True):
-    st.download_button(
-        "Download CSV",
-        table.to_csv(index=index).encode("utf-8"),
+@st.cache_data(show_spinner=False, max_entries=32)
+def csv_bytes(fingerprint, _table, index):
+    return _table.to_csv(index=index).encode("utf-8")
+
+
+def download_csv(table, name, key, index=True, label="Download CSV", container=st):
+    # The CSV is built once per table (download buttons are re-created on
+    # every rerun, and writing a large table out each time is slow).
+    fingerprint = (
+        tuple(map(str, table.columns)),
+        len(table),
+        int(pd.util.hash_pandas_object(table, index=True).sum()),
+        index,
+    )
+    container.download_button(
+        label,
+        csv_bytes(fingerprint, table, index),
         file_name=f"{name}.csv",
         mime="text/csv",
         icon=":material/download:",
@@ -463,7 +524,7 @@ def landing_page():
     steps = [
         (":material/upload_file:", "1. Upload", "Add a CSV file in the sidebar."),
         (":material/auto_fix_high:", "2. Clean", "Fill in missing values automatically with a machine-learning imputer."),
-        (":material/insights:", "3. Explore", "Browse an overview, 7 kinds of statistics and 26 charts."),
+        (":material/insights:", "3. Explore", "Browse an overview, 7 kinds of statistics, 26 charts and 14 outlier detection methods."),
     ]
     for col, (icon, title, text) in zip(st.columns(3), steps):
         with col.container(border=True):
@@ -650,6 +711,12 @@ def visualize_tab(df, token):
         if any(c is None for c in chosen):
             st.info(f"This dataset has no suitable columns for a {chart.lower()}.", icon=":material/info:")
             return
+        singles = [(label, col) for (label, kind), col in zip(inputs, chosen) if kind != "numeric_multi"]
+        picked = [col for _, col in singles]
+        if len(set(picked)) < len(picked):
+            labels = " / ".join(label for label, _ in singles)
+            st.info(f"Choose a different column for each of {labels}.", icon=":material/info:")
+            return
         kind, output = render_chart(token, func_name, tuple(chosen), df)
         if kind == "error":
             st.warning(f"Couldn't draw this chart: {output}", icon=":material/warning:")
@@ -665,6 +732,140 @@ def visualize_tab(df, token):
                 icon=":material/download:",
                 key=f"dl_png_{func_name}",
             )
+
+
+OUTLIER_FAMILIES = {
+    "Per column": "per_column",
+    "Across columns": "multi_column",
+}
+# rows shown in the table of outlier rows
+MAX_OUTLIER_ROWS_SHOWN = 1000
+
+
+def outlier_param_widget(method, name, spec):
+    label, default, low, high, step, help_text = spec
+    key = f"out_{method}_{name}"
+    if name == "metric":
+        return st.selectbox(label, KNN_METRICS, key=key, help=help_text)
+    if isinstance(default, int):
+        return st.number_input(label, int(low), int(high), int(default), int(step), key=key, help=help_text)
+    return st.slider(label, float(low), float(high), float(default), float(step), key=key, help=help_text)
+
+
+def outliers_tab(df, token):
+    numeric = column_options(df, "numeric")
+    if not numeric:
+        st.info("Outlier detection needs at least one numeric column.", icon=":material/info:")
+        return
+
+    left, right = st.columns([1, 2.6], gap="large")
+    with left:
+        family_label = st.radio(
+            "Approach",
+            list(OUTLIER_FAMILIES),
+            key="out_family",
+            horizontal=True,
+            help="Per column: each value is compared with the rest of its column. "
+            "Across columns: each row is compared with the other rows using all the chosen "
+            "columns together, so it also finds unusual combinations of ordinary values.",
+        )
+        family = OUTLIER_FAMILIES[family_label]
+        methods = [m for m, spec in OUTLIER_METHODS.items() if spec["family"] == family]
+        method = st.selectbox("Method", methods, key=f"out_method_{family}")
+        spec = OUTLIER_METHODS[method]
+        st.caption(spec["help"])
+
+        default_cols = [c for c in numeric if not looks_like_id(df, c)][:8] or numeric[:8]
+        columns = st.multiselect("Columns", numeric, default=default_cols, key=f"out_cols_{family}")
+        params = {name: outlier_param_widget(method, name, p) for name, p in spec["params"].items()}
+
+    with right:
+        if not columns:
+            st.info("Choose at least one numeric column.", icon=":material/info:")
+            return
+        status, result = detect_outliers(token, method, tuple(columns), tuple(sorted(params.items())), df)
+        if status == "error":
+            st.warning(f"Couldn't run {method}: {result}", icon=":material/warning:")
+            return
+        show_outlier_result(df, result, family)
+
+
+def unused_name(name, existing):
+    """name, or name with a suffix if the data already has a column called that."""
+    existing = set(map(str, existing))
+    candidate, n = name, 2
+    while candidate in existing:
+        candidate, n = f"{name} ({n})", n + 1
+    return candidate
+
+
+def show_outlier_result(df, result, family):
+    is_outlier = result.is_outlier
+    n_checked = int(result.evaluated.sum())
+    n_out = int(is_outlier.sum())
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Rows checked", f"{n_checked:,}", border=True)
+    c2.metric("Outlier rows", f"{n_out:,}", border=True)
+    c3.metric("Share of rows", f"{n_out / max(n_checked, 1):.1%}", border=True)
+    st.caption(f"Threshold: {result.threshold}.")
+    skipped = len(df) - n_checked
+    if skipped:
+        st.caption(
+            f"{skipped:,} rows have missing values in "
+            f"{'the chosen columns' if family == 'multi_column' else 'every chosen column'} "
+            "and weren't checked. Fill in missing values from the sidebar to include them."
+        )
+
+    if family == "per_column" and len(result.columns) > 1:
+        st.markdown("**Outliers per column**")
+        st.dataframe(
+            result.summary(),
+            column_config={
+                "Outliers (%)": st.column_config.ProgressColumn(
+                    "Outliers (%)", format="%.1f%%", min_value=0, max_value=100
+                )
+            },
+        )
+
+    # chart: a column against the row number (per column), or two of the
+    # chosen columns against each other (across columns)
+    cols = result.columns
+    if family == "multi_column" and len(cols) >= 2:
+        cx, cy = st.columns(2)
+        x_col = cx.selectbox("Chart X", cols, index=0, key="out_chart_x")
+        y_col = cy.selectbox("Chart Y", cols, index=1, key="out_chart_y")
+    else:
+        x_col = None
+        y_col = st.selectbox("Chart column", cols, key="out_chart_col")
+    chart_outliers = is_outlier if family == "multi_column" else result.flags[y_col]
+    st.plotly_chart(
+        vizualize().outlier_overview(df, chart_outliers, x_col, y_col),
+        key="outlier_chart",
+    )
+
+    if n_out == 0:
+        st.success("No outliers found with these settings.", icon=":material/check_circle:")
+        return
+
+    st.markdown("**Outlier rows**")
+    table = df[is_outlier].copy()
+    score_col = unused_name("Outlier score", table.columns)
+    table.insert(0, score_col, result.score[is_outlier].round(4))
+    if family == "per_column":
+        flagged = result.flags[is_outlier]
+        table.insert(1, unused_name("Flagged in", table.columns),
+                     flagged.apply(lambda row: ", ".join(map(str, row.index[row])), axis=1))
+    table = table.sort_values(score_col, ascending=False)
+    if len(table) > MAX_OUTLIER_ROWS_SHOWN:
+        st.caption(f"The {MAX_OUTLIER_ROWS_SHOWN:,} highest-scoring of {len(table):,} outlier rows.")
+    st.dataframe(table.head(MAX_OUTLIER_ROWS_SHOWN))
+
+    d1, d2 = st.columns(2)
+    download_csv(table, "outlier_rows", key="dl_outliers", index=False,
+                 label="Download outlier rows", container=d1)
+    download_csv(df[~is_outlier], "data_without_outliers", key="dl_without_outliers", index=False,
+                 label="Download data without outliers", container=d2)
 
 
 def main():
@@ -684,8 +885,13 @@ def main():
         f"{st.session_state.dataset.lower()} data"
     )
 
-    overview, statistics, visualize = st.tabs(
-        [":material/table_view: Overview", ":material/functions: Statistics", ":material/bar_chart: Visualize"]
+    overview, statistics, visualize, outliers = st.tabs(
+        [
+            ":material/table_view: Overview",
+            ":material/functions: Statistics",
+            ":material/bar_chart: Visualize",
+            ":material/scatter_plot: Outliers",
+        ]
     )
     with overview:
         overview_tab(df, token)
@@ -693,6 +899,8 @@ def main():
         statistics_tab(df, token)
     with visualize:
         visualize_tab(df, token)
+    with outliers:
+        outliers_tab(df, token)
 
 
 if __name__ == "__main__":

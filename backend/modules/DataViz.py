@@ -21,6 +21,7 @@ import seaborn as sns
 import missingno as msno
 import plotly.express as px
 import pandas as pd
+import numpy as np
 
 # app colours (match .streamlit/config.toml)
 PRIMARY = "#4F46E5"
@@ -415,6 +416,38 @@ class vizualize:
         ax.set_xlabel("Index", fontsize=12)
         ax.set_ylabel(col1, fontsize=12)
         ax.legend()
+        return fig
+
+    def outlier_overview(self, df, is_outlier, x_col=None, y_col=None):
+        """Interactive scatter with outliers highlighted.
+
+        y_col against x_col, or against the row number when x_col is None.
+        Normal rows are sampled on large data; outliers are kept (up to
+        MAX_POINTS) so they all stay visible.
+        """
+        x_label = str(x_col) if x_col is not None else "Row number"
+        # fixed internal column names, so any column name in the data
+        # (even "Status", or x == y) can't collide
+        data = pd.DataFrame(
+            {
+                "_x": df[x_col].to_numpy() if x_col is not None else np.arange(len(df)),
+                "_y": df[y_col].to_numpy(),
+                "_status": np.where(is_outlier.to_numpy(), "Outlier", "Normal"),
+            }
+        ).replace([np.inf, -np.inf], np.nan).dropna()
+        outliers = self._sample(data[data["_status"] == "Outlier"], self.MAX_POINTS)
+        normal = self._sample(data[data["_status"] == "Normal"], self.MAX_POINTS)
+        fig = px.scatter(
+            pd.concat([normal, outliers]),
+            x="_x",
+            y="_y",
+            color="_status",
+            color_discrete_map={"Normal": LIGHT, "Outlier": ACCENT},
+            category_orders={"_status": ["Normal", "Outlier"]},
+            labels={"_x": x_label, "_y": str(y_col), "_status": "Status"},
+            title=f"{y_col} vs {x_label}",
+        )
+        fig.update_traces(marker={"size": 6, "opacity": 0.8})
         return fig
 
     # geographic data vizualization #

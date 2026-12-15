@@ -13,11 +13,12 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 ---
 
 ### **Key Features**  
-- 📁 **Upload CSV Files**: Upload a CSV in the sidebar, or try the app with built-in sample data.  
+- 📁 **Upload CSV Files**: Upload a CSV in the sidebar, or try the app with built-in sample data. Comma, semicolon, tab or pipe delimited; UTF-8 or Latin-1/Windows-1252; `1,234`-style numbers are read as numbers.  
 - 🧹 **Automatic Cleaning**: Fill in missing values with a machine-learning imputer, then switch between the original and cleaned data.  
 - 🗂️ **Overview**: Row/column counts, missing values, duplicates, a per-column summary and a data preview.  
 - 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
 - 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  
+- 🎯 **Outlier Detection**: 14 methods: per column (z-score, modified z-score, IQR, Grubbs, generalized ESD) and across columns (robust Mahalanobis, Isolation Forest, LOF, One-Class SVM, kNN, DBSCAN, k-means, Gaussian mixture, PCA). Interactive chart, outlier table, and downloads of the outlier rows or the data without them.  
 - 🤖 **Model Creation** *(planned)*: Build predictive models using integrated algorithms.  
 - 📡 **API Integration** *(planned)*: Support for live data sources.  
 
@@ -44,7 +45,8 @@ backend/
 ├── modules/
 │   ├── EDA.py         # cleaning + descriptive statistics
 │   ├── DataViz.py     # plotting functions
-│   └── ...            # outlier detection, scaling, encoding, training (in progress)
+│   ├── outlierdetector.py  # outlier detection methods
+│   └── ...            # scaling, encoding, training (in progress)
 └── prototypes/        # early Flask prototype and exploration notebook (not used by the app)
 ```
 
