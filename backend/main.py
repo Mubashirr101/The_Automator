@@ -13,6 +13,8 @@ import hashlib
 import io
 import os
 import pathlib
+import time
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -20,7 +22,7 @@ import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.DataViz import vizualize
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
-from modules import modeltrainer
+from modules import apiclient, modeltrainer
 
 
 # ── Configuration: statistics ────────────────────────────────────────────────
@@ -491,6 +493,260 @@ def clear_dataset():
 
 def use_sample(on):
     st.session_state.use_sample = on
+    if on:
+        disconnect_api()
+
+
+# ── Loading data from an API ─────────────────────────────────────────────────
+API_EXAMPLES = {
+    "Earthquakes in the past week (USGS)": {
+        "url": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_week.geojson",
+    },
+    "Hourly weather in London, last 30 days (Open-Meteo)": {
+        "url": "https://api.open-meteo.com/v1/forecast?latitude=51.51&longitude=-0.13"
+        "&hourly=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,cloud_cover"
+        "&past_days=30&forecast_days=1",
+    },
+    "Issues of the pandas project (GitHub API)": {
+        "url": "https://api.github.com/repos/pandas-dev/pandas/issues?state=all&per_page=100",
+        "pagination": "link_header",
+        "max_pages": 5,
+    },
+}
+AUTO_REFRESH = {"Off": 0, "Every minute": 60, "Every 5 minutes": 300, "Every 15 minutes": 900, "Every hour": 3600}
+# dialog widget key -> ApiRequest field
+API_FORM = {
+    "api_url": "url", "api_method": "method", "api_auth": "auth", "api_auth_name": "auth_name",
+    "api_secret": "secret", "api_username": "username", "api_body": "body",
+    "api_records_path": "records_path", "api_pagination": "pagination", "api_page_param": "page_param",
+    "api_page_start": "page_start", "api_limit_param": "limit_param", "api_page_size": "page_size",
+    "api_next_path": "next_path", "api_max_pages": "max_pages",
+}
+API_DEFAULTS = apiclient.ApiRequest(url="")
+
+
+def saved_apis():
+    """APIs saved in .streamlit/secrets.toml under [apis.<name>] (keys as ApiRequest)."""
+    try:
+        section = st.secrets.get("apis", {})
+        return {str(cfg.get("label", name)): {k: v for k, v in cfg.items() if k != "label"}
+                for name, cfg in section.items()}
+    except Exception:  # no secrets file
+        return {}
+
+
+def fill_api_form(values):
+    """Put a request (dict of ApiRequest fields) into the dialog's widgets."""
+    for key, field_name in API_FORM.items():
+        st.session_state[key] = values.get(field_name, getattr(API_DEFAULTS, field_name))
+    headers = values.get("headers", ())
+    if isinstance(headers, dict):
+        headers = headers.items()
+    st.session_state.api_headers = "\n".join(f"{name}: {value}" for name, value in headers)
+
+
+def prepare_api_form():
+    # opening the dialog: show the current request, if there is one
+    request = st.session_state.get("api_request")
+    fill_api_form(vars(request) if request is not None else {})
+    st.session_state.pop("api_preset", None)
+
+
+def apply_preset():
+    name = st.session_state.get("api_preset")
+    presets = {**API_EXAMPLES, **saved_apis()}
+    if name in presets:
+        fill_api_form(presets[name])
+
+
+def form_request():
+    values = {field_name: st.session_state.get(key) for key, field_name in API_FORM.items()}
+    headers = []
+    for line in st.session_state.get("api_headers", "").splitlines():
+        if line.strip():
+            name, sep, value = line.partition(":")
+            if not sep or not name.strip():
+                raise apiclient.ApiError(f'header lines must look like "Name: value" (got "{line.strip()}").')
+            headers.append((name.strip(), value.strip()))
+    values["url"] = (values["url"] or "").strip()
+    if not values["url"]:
+        raise apiclient.ApiError("enter the API's URL.")
+    for name in ("page_start", "page_size", "max_pages"):
+        values[name] = int(values[name])
+    return apiclient.ApiRequest(headers=tuple(headers), **values)
+
+
+@st.dialog("Load data from an API", width="large")
+def api_dialog():
+    presets = {**API_EXAMPLES, **saved_apis()}
+    st.selectbox(
+        "Start from",
+        list(presets),
+        index=None,
+        key="api_preset",
+        on_change=apply_preset,
+        placeholder="An example, or one of your saved APIs (optional)",
+        help="Saved APIs come from the [apis] section of .streamlit/secrets.toml (see the README).",
+    )
+    st.text_input("URL", key="api_url", placeholder="https://api.example.com/v1/orders?status=paid",
+                  help="The endpoint that returns the data, with any query parameters.")
+    c1, c2 = st.columns([1, 2])
+    method = c1.radio("Method", ["GET", "POST"], key="api_method", horizontal=True)
+    auth = c2.selectbox("Authentication", list(apiclient.AUTH_TYPES), format_func=apiclient.AUTH_TYPES.get,
+                        key="api_auth")
+    if auth in ("header", "query"):
+        st.text_input("Key name", key="api_auth_name",
+                      placeholder="X-API-Key" if auth == "header" else "api_key",
+                      help="The header or URL parameter the API reads the key from (see its documentation).")
+    if auth == "basic":
+        st.text_input("Username", key="api_username")
+    if auth != "none":
+        st.text_input(
+            "Password" if auth == "basic" else "Token" if auth == "bearer" else "API key",
+            key="api_secret",
+            type="password",
+            help="Sent only to this API. It stays in this browser session and is never saved or logged.",
+        )
+    if method == "POST":
+        st.text_area("Request body (JSON)", key="api_body", height=100, placeholder='{"query": "..."}')
+
+    with st.expander("Pagination: fetch more than one page"):
+        pagination = st.selectbox("Type", list(apiclient.PAGINATION_TYPES),
+                                  format_func=apiclient.PAGINATION_TYPES.get, key="api_pagination")
+        p1, p2 = st.columns(2)
+        if pagination == "page":
+            p1.text_input("Page parameter", key="api_page_param")
+            p2.number_input("First page", 0, 10, key="api_page_start")
+        elif pagination == "offset":
+            p1.text_input("Offset parameter", key="api_page_param")
+            p2.text_input("Limit parameter", key="api_limit_param")
+            p1.number_input("Rows per page", 1, 10_000, key="api_page_size")
+        elif pagination == "next_url":
+            p1.text_input("Where the next URL is", key="api_next_path",
+                          help='Dotted path in the response, e.g. "next" or "links.next".')
+        elif pagination == "cursor":
+            p1.text_input("Where the cursor is", key="api_next_path",
+                          help='Dotted path in the response, e.g. "next_cursor" or "meta.next".')
+            p2.text_input("Cursor parameter", key="api_page_param", help='e.g. "cursor" or "after".')
+        if pagination != "none":
+            st.number_input("At most this many pages", 1, apiclient.MAX_PAGES, key="api_max_pages")
+
+    with st.expander("Advanced"):
+        st.text_input("Where the records are", key="api_records_path", placeholder="Found automatically",
+                      help='Dotted path to the list of records in a JSON response, e.g. "data.items". '
+                      "Leave empty to use the largest table-like part of the response.")
+        st.text_area("Extra headers", key="api_headers", height=80, placeholder="Accept-Language: en",
+                     help="One per line, as Name: value.")
+
+    if st.button("Load data", type="primary", icon=":material/download:"):
+        try:
+            request = form_request()
+            with st.spinner("Fetching..."):
+                result = apiclient.fetch(request, csv_reader=load_csv)
+        except apiclient.ApiError as e:
+            st.error(f"Couldn't load the data: {e}", icon=":material/error:")
+            return
+        use_api_result(request, result)
+        st.rerun()  # closes the dialog
+    if not apiclient.private_urls_allowed():
+        st.caption("Data is fetched by the app's server, from public addresses only.")
+
+
+def use_api_result(request, result, refresh=False):
+    """Make fetched data the current dataset. A refresh keeps the user's
+    choices (and redoes the cleaning) when the columns are the same."""
+    version = st.session_state.get("api_version", 0) + 1
+    st.session_state.api_version = version
+    st.session_state.api_request = request
+    st.session_state.api_meta = {
+        "fetched_at": result.fetched_at, "pages": result.pages, "n_bytes": result.n_bytes,
+        "records_path": result.records_path, "notes": result.notes, "seconds": result.seconds,
+    }
+    st.session_state.pop("api_error", None)
+    df = result.df
+    raw = st.session_state.get("raw_df")
+    same_columns = refresh and raw is not None and list(raw.columns) == list(df.columns)
+    if not same_columns:
+        set_dataset(("api", version), request.describe(), df)
+        st.session_state.use_sample = False
+        st.session_state.upload_key = st.session_state.get("upload_key", 0) + 1
+        return
+    # refresh: same columns, so the analysis choices still apply
+    st.session_state.file_id = ("api", version)
+    st.session_state.raw_df = df
+    info = st.session_state.get("clean_info")
+    if st.session_state.get("cleaned_df") is not None and info:
+        columns = tuple(c for c in info["columns"] if c in df.columns and df[c].isna().any())
+        method = CLEAN_METHODS[info["method"]]
+        st.session_state.cleaned_df = clean_data(data_fingerprint(df), method, columns, df) if columns else df.copy()
+
+
+def refresh_api():
+    """Fetch the current request again. Returns True if the data changed."""
+    request = st.session_state.get("api_request")
+    if request is None:
+        return False
+    try:
+        result = apiclient.fetch(request, csv_reader=load_csv)
+    except apiclient.ApiError as e:
+        st.session_state.api_error = str(e)
+        return False
+    if data_fingerprint(result.df) == data_fingerprint(st.session_state.raw_df):
+        st.session_state.api_meta.update(fetched_at=result.fetched_at, unchanged=True)
+        st.session_state.pop("api_error", None)
+        return False
+    use_api_result(request, result, refresh=True)
+    return True
+
+
+def disconnect_api():
+    for key in ("api_request", "api_meta", "api_error"):
+        st.session_state.pop(key, None)
+
+
+def local_time(timestamp):
+    try:
+        zone = ZoneInfo(st.context.timezone) if st.context.timezone else None
+    except Exception:
+        zone = None
+    return pd.Timestamp(timestamp, unit="s", tz="UTC").tz_convert(zone).strftime("%H:%M:%S") if zone else \
+        time.strftime("%H:%M:%S", time.localtime(timestamp))
+
+
+def api_panel():
+    request = st.session_state.api_request
+    meta = st.session_state.api_meta
+    with st.container(border=True):
+        st.markdown(f":material/api: **{request.describe()}**")
+        rows = len(st.session_state.raw_df)
+        pages = f" from {meta['pages']} pages" if meta["pages"] > 1 else ""
+        st.caption(f"{rows:,} rows{pages} · fetched at {local_time(meta['fetched_at'])}"
+                   + (" · no new data" if meta.get("unchanged") else ""))
+        for note in meta["notes"]:
+            st.caption(note)
+        st.button("Refresh now", icon=":material/refresh:", on_click=refresh_api, width="stretch")
+        interval = AUTO_REFRESH[st.selectbox(
+            "Auto-refresh", list(AUTO_REFRESH), key="api_auto_refresh",
+            help="Fetch the data again on a schedule while this page is open. Charts, statistics "
+            "and cleaning update; your choices are kept when the columns stay the same.",
+        )]
+        st.button("Disconnect", icon=":material/link_off:", on_click=disconnect_api, type="tertiary")
+    if st.session_state.get("api_error"):
+        st.warning(f"The last refresh failed, so this is the earlier data: {st.session_state.api_error}",
+                   icon=":material/warning:")
+    if interval:
+        auto_refresh(interval)
+
+
+def auto_refresh(seconds):
+    @st.fragment(run_every=seconds)
+    def tick():
+        meta = st.session_state.get("api_meta")
+        # the fragment also runs with every app rerun: only fetch when it's due
+        if meta and time.time() - meta["fetched_at"] >= seconds - 1 and refresh_api():
+            st.rerun()  # the whole app, with the new data
+
+    tick()
 
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
@@ -500,10 +756,21 @@ def sidebar():
         st.title(":material/precision_manufacturing: The Automator", anchor=False)
         st.caption("Upload a CSV, clean it, explore it, and train models on it.")
 
-        csv_file = st.file_uploader("Upload a CSV file", type="csv")
+        # the key changes to empty the uploader when data is loaded from an API
+        csv_file = st.file_uploader(
+            "Upload a CSV file", type="csv", key=f"upload_{st.session_state.get('upload_key', 0)}"
+        )
+        connected = st.session_state.get("api_request") is not None
+        if st.button(
+            "Edit API request" if connected and csv_file is None else "Load from an API",
+            icon=":material/api:",
+            on_click=prepare_api_form,
+        ):
+            api_dialog()
 
         if csv_file is not None:
             st.session_state.use_sample = False
+            disconnect_api()
             file_id = getattr(csv_file, "file_id", None) or (csv_file.name, csv_file.size)
             if st.session_state.get("file_id") != file_id:
                 try:
@@ -513,6 +780,8 @@ def sidebar():
                     st.error(f"Couldn't read this file as a CSV: {e}")
                     return False
                 set_dataset(file_id, csv_file.name, df)
+        elif connected:
+            api_panel()
         elif st.session_state.get("use_sample"):
             if st.session_state.get("file_id") != "sample":
                 set_dataset("sample", "Sample sales data", sample_dataset())
@@ -649,6 +918,9 @@ def landing_page():
         args=(True,),
     )
     st.caption("A small made-up sales dataset, with a few missing values to clean.")
+    if st.button("Load data from an API", icon=":material/api:", on_click=prepare_api_form, key="landing_api"):
+        api_dialog()
+    st.caption("Live data from a web API (JSON or CSV): try earthquakes, weather or GitHub issues.")
 
 
 def overview_tab(df, token):
@@ -1120,8 +1392,8 @@ def model_tab(df, token):
             return
         if run["config"]["token"] != token:
             st.info(
-                f"This model was trained on the {run['config']['token'][1].lower()} data. "
-                "Train again to use the data shown now.",
+                "The data has changed since this model was trained (a new file, an API refresh, "
+                "or a switch between original and cleaned data). Train again to use the current data.",
                 icon=":material/info:",
             )
         elif config is not None and config != run["config"]:
@@ -1251,9 +1523,9 @@ def show_model_results(result):
         mime="application/octet-stream",
         icon=":material/download:",
         key="dl_model",
-        help="A scikit-learn pipeline saved with joblib (preprocessing + model). Load it with "
-        "joblib.load() in Python with this app's backend folder on the path, then call "
-        ".predict() on a DataFrame with the feature columns.",
+        help="The model with its preprocessing, saved with joblib. Serve it as a prediction API "
+        "with `python backend/serve_model.py <file>.joblib` (see the README), or load it in "
+        "Python with joblib.load() with this app's backend folder on the path.",
     )
 
 
@@ -1266,8 +1538,8 @@ def model_bytes(result):
 
     buffer = io.BytesIO()
     joblib.dump(
-        {"pipeline": result.pipeline, "features": list(result.plan.index), "target": result.target,
-         "task": result.task, "classes": result.classes},
+        {"pipeline": result.pipeline, "features": list(result.plan.index), "plan": result.plan,
+         "target": result.target, "task": result.task, "classes": result.classes},
         buffer,
     )
     return buffer.getvalue()
