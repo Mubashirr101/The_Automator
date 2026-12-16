@@ -2133,6 +2133,188 @@ def visualize_tab(df, token):
                               "title": chart_title(chart, chosen)}, key=f"dash_add_{func_name}")
 
 
+# ── Pivot ────────────────────────────────────────────────────────────────────
+PIVOT_CHARTS = ("Auto", "Bar", "Line", "Heatmap")
+PIVOT_TABLE_ROWS = 1000
+
+
+@st.cache_data(show_spinner="Summarising...", max_entries=32)
+def pivot_result(token, spec, _df):
+    from modules import pivot
+
+    s = dict(spec)
+    try:
+        return pivot.build(_df, s["rows"], s["values"], s["agg"], split=s.get("split"), period=s.get("period"),
+                           show=s.get("show", "Values"), totals=s.get("totals", True)), None
+    except pivot.PivotError as e:
+        return None, str(e)
+
+
+def pivot_spec(item):
+    """The settings of a pivot dashboard item, as a hashable tuple."""
+    p = dict(item.get("params") or ())
+    return (("rows", tuple(p.get("rows") or ())), ("values", tuple(p.get("values") or ())),
+            ("agg", p.get("agg", "Sum")), ("split", p.get("split")), ("period", p.get("period")),
+            ("show", p.get("show", "Values")), ("totals", bool(p.get("totals", True))),
+            ("chart", p.get("chart", "Auto")))
+
+
+def default_group(df):
+    """A column worth grouping by: a date, else a category with a handful of values."""
+    for col in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df[col]) and df[col].notna().any():
+            return col
+    few = [c for c in df.columns if not looks_like_id(df, c) and 2 <= df[c].nunique() <= MAX_CATEGORICAL_NUMERIC_VALUES
+           and not pd.api.types.is_float_dtype(df[c])]
+    text = [c for c in few if not pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c])]
+    return (text or few or list(df.columns))[0]
+
+
+def default_measure(df, rows):
+    """A numeric column worth summing or averaging: many distinct values, not an ID."""
+    for col in column_options(df, "numeric"):
+        if col not in rows and not looks_like_id(df, col) and df[col].nunique() > MAX_CATEGORICAL_NUMERIC_VALUES:
+            return col
+    return None
+
+
+def pivot_settings(df):
+    from modules import pivot
+
+    columns = list(df.columns)
+    rows = st.multiselect("Group by", columns, default=[default_group(df)], key="pvt_rows",
+                          help="One row per value (or combination of values) of these columns.")
+    period = None
+    if any(pd.api.types.is_datetime64_any_dtype(df[c]) for c in rows):
+        date_col = next(c for c in rows if pd.api.types.is_datetime64_any_dtype(df[c]))
+        suggested = pivot.suggest_period(df[date_col])
+        period = st.segmented_control("Dates by", list(pivot.PERIODS), default=suggested, key="pvt_period") \
+            or suggested
+    values = st.multiselect(
+        "Values", [pivot.ROW_COUNT] + [c for c in columns if c not in rows],
+        default=[default_measure(df, rows) or pivot.ROW_COUNT], key="pvt_values",
+        help=f"The columns to summarise. **{pivot.ROW_COUNT}** counts the rows in each group.",
+    )
+    only_count = values in ([], [pivot.ROW_COUNT])
+    agg = st.selectbox("Summary", list(pivot.AGGREGATIONS), key="pvt_agg", disabled=only_count,
+                       help="How the values of each group are combined. Sum, Average and Median need numbers.")
+    split_options = [None] + [c for c in columns if c not in rows and df[c].nunique() <= 200]
+    split = st.selectbox("Split into columns by", split_options, key="pvt_split",
+                         format_func=lambda c: "Nothing" if c is None else str(c),
+                         help="Turn the values of this column into columns (a cross-tab). Needs one value.")
+    show = st.radio("Show", pivot.SHOW, horizontal=True, key="pvt_show",
+                    help="Shares need Sum, Count or Number of rows; **% of row** also needs a split.")
+    chart = st.segmented_control("Chart", PIVOT_CHARTS, default="Auto", key="pvt_chart") or "Auto"
+    totals = st.toggle("Total row", value=True, key="pvt_totals")
+    return (("rows", tuple(rows)), ("values", tuple(values)), ("agg", "Count" if only_count else agg),
+            ("split", split), ("period", period), ("show", show), ("totals", totals), ("chart", chart))
+
+
+def pivot_headline(result, spec):
+    """One sentence about the biggest and smallest group."""
+    from modules import pivot
+
+    table = pivot.without_total(result)
+    if result.split is not None or len(table) < 2 or result.by_time:
+        return ""
+    value = result.values[0]
+    numbers = pd.to_numeric(table[value], errors="coerce")
+    if numbers.isna().all():
+        return ""
+    top, bottom = numbers.idxmax(), numbers.idxmin()
+    name = lambda i: " · ".join(str(table.loc[i, c]) for c in result.rows)  # noqa: E731
+    pct = spec["show"] != "Values"
+    fmt = (lambda v: f"{v:.1f}%") if pct else (lambda v: f"{v:,.4g}")
+    text = f"**{name(top)}** has the highest {value.lower() if pct else value} ({fmt(numbers[top])})"
+    text += f" and **{name(bottom)}** the lowest ({fmt(numbers[bottom])})"
+    if not pct and numbers[bottom] > 0 and numbers[top] / numbers[bottom] >= 1.5:
+        text += f": {numbers[top] / numbers[bottom]:.1f} times as much"
+    return text + "."
+
+
+def pivot_figure(result, spec, theme):
+    from modules import pivot
+
+    table = pivot.without_total(result)
+    return vizualize(theme).pivot_chart(table, result.rows, result.values, spec["chart"], result.by_time,
+                                        percent=spec["show"] != "Values")
+
+
+def pivot_tab(df, token):
+    left, right = split("pivot")
+    with left:
+        spec_tuple = pivot_settings(df)
+    spec = dict(spec_tuple)
+    with right:
+        if not spec["rows"]:
+            st.info("Choose at least one column to group by.", icon=":material/arrow_back:")
+            return
+        result, error = pivot_result(token, spec_tuple, df)
+        if error:
+            st.info(f"Can't summarise this way: {error}", icon=":material/info:")
+            return
+        headline = pivot_headline(result, spec)
+        if headline:
+            st.markdown(headline)
+        for note in result.notes:
+            st.caption(note)
+        table = result.table
+        fmt = "%.1f%%" if spec["show"] != "Values" else None
+        config = {c: st.column_config.NumberColumn(format=fmt or "localized") for c in result.values}
+        shown = table.head(PIVOT_TABLE_ROWS)
+        st.dataframe(shown, hide_index=True, column_config=config, height=min(38 + 35 * len(shown), 420))
+        if len(table) > PIVOT_TABLE_ROWS:
+            st.caption(f"First {PIVOT_TABLE_ROWS:,} of {len(table):,} rows shown; the download has them all.")
+        if len(pivot_without_total(result)) >= 1:
+            st.plotly_chart(pivot_figure(result, spec, current_theme()), key="pivot_chart")
+        title = pivot_title(spec)
+        with st.container(horizontal=True):
+            download_csv(table, f"pivot_{safe_name('_'.join(map(str, spec['rows'])))}", key="dl_pivot",
+                         index=False, label="Download table")
+            dashboard_button(pivot_item(spec_tuple, title), key="dash_add_pivot")
+
+
+def pivot_without_total(result):
+    from modules import pivot
+
+    return pivot.without_total(result)
+
+
+def pivot_title(spec):
+    values = [v for v in spec["values"]] or ["Number of rows"]
+    what = ", ".join(map(str, values)) if values != ["Number of rows"] else "Rows"
+    agg = "" if values == ["Number of rows"] else f"{spec['agg']} of "
+    title = f"{agg}{what} by {', '.join(map(str, spec['rows']))}"
+    if spec.get("split") is not None:
+        title += f" and {spec['split']}"
+    return title
+
+
+def pivot_item(spec_tuple, title):
+    from modules import pivot
+
+    spec = dict(spec_tuple)
+    used = [*spec["rows"], *(v for v in spec["values"] if v != pivot.ROW_COUNT)]
+    if spec["split"] is not None:
+        used.append(spec["split"])
+    return {"kind": "pivot", "title": title, "columns": tuple(used), "params": spec_tuple, "width": "full"}
+
+
+def pivot_blocks(card, item, df, token, theme):
+    from modules.dashboard import Block
+
+    spec_tuple = pivot_spec(item)
+    result, error = pivot_result(token, spec_tuple, df)
+    if error:
+        card.skipped = f"Can't summarise this way: {error}"
+        return
+    spec = dict(spec_tuple)
+    if len(pivot_without_total(result)):
+        card.blocks.append(Block("plotly", pivot_figure(result, spec, theme)))
+    caption = pivot_headline(result, spec).replace("**", "")
+    card.blocks.append(Block("table", result.table.head(DASH_PIVOT_ROWS), caption=caption))
+
+
 OUTLIER_FAMILIES = {
     "Per column": "per_column",
     "Across columns": "multi_column",
@@ -2783,12 +2965,14 @@ DASH_KINDS = {
     "stat": (":material/functions:", "Statistics"),
     "outliers": (":material/scatter_plot:", "Outliers"),
     "model": (":material/model_training:", "Model results"),
-    "insights": (":material/lightbulb: ", "Key findings"),
+    "insights": (":material/lightbulb:", "Key findings"),
+    "pivot": (":material/pivot_table_chart:", "Pivot table"),
 }
 DASH_SAMPLE_ROWS = 20
 DASH_OUTLIER_ROWS = 20
 DASH_MAX_CROSSTABS = 6
 DASH_MAX_FINDINGS = 8
+DASH_PIVOT_ROWS = 50
 LAYOUT_VERSION = 1
 # what makes two items the same (title and width are presentation)
 DASH_IDENTITY = ("kind", "func", "columns", "stat_type", "metrics", "method", "params", "chart_columns")
@@ -2903,6 +3087,8 @@ def build_card(item, df, token, theme, run=None):
         outlier_blocks(card, item, df, token, theme)
     elif kind == "model":
         model_blocks(card, token, theme, run)
+    elif kind == "pivot":
+        pivot_blocks(card, item, df, token, theme)
     elif kind == "insights":
         found = find_insights(token, df)[:DASH_MAX_FINDINGS]
         if found:
@@ -3366,13 +3552,14 @@ TABS = {
     ":material/lightbulb: Insights": insights_tab,
     ":material/functions: Statistics": statistics_tab,
     ":material/bar_chart: Visualize": visualize_tab,
+    ":material/pivot_table_chart: Pivot": pivot_tab,
     ":material/scatter_plot: Outliers": outliers_tab,
     ":material/model_training: Model": model_tab,
     ":material/dashboard: Dashboard": dashboard_tab,
 }
 # keys of the widgets whose choices are kept (download buttons excluded:
 # buttons have no state)
-WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_", "filt_")
+WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_", "filt_", "pvt_")
 # dashboard settings: kept across tab switches and when new data is loaded
 DASH_SETTINGS = ("dash_title", "dash_description", "dash_theme", "dash_include_data", "dash_small")
 

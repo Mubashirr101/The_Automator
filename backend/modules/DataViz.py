@@ -661,6 +661,48 @@ class vizualize:
         fig.update_yaxes(type="category")
         return fig
 
+    PIVOT_BARS = 40  # bars (groups) drawn in a pivot bar chart; heatmaps take up to MAX_HEATMAP_SIZE rows
+
+    def pivot_chart(self, table, rows, values, chart="Bar", by_time=False, percent=False):
+        """A chart of a pivot table (modules.pivot, without its Total row):
+        rows are the grouping columns, values the summary columns."""
+        data = table.copy()
+        if len(rows) > 1:  # one axis label per group, e.g. "First · male"
+            label = " · ".join(map(str, rows))
+            data[label] = data[rows].astype(str).agg(" · ".join, axis=1)
+        else:
+            label = rows[0]
+            data[label] = data[label].astype(str)
+        value_title = "Share (%)" if percent else ("Value" if len(values) > 1 else str(values[0]))
+        long = data.melt(id_vars=[label], value_vars=values, var_name="\0series", value_name="\0value")
+        names = {"\0value": value_title, "\0series": ""}
+        palette = self.c["palette"]
+        if chart == "Heatmap":
+            shown = data.head(self.MAX_HEATMAP_SIZE)
+            z = shown[values].to_numpy(dtype=float)
+            fig = px.imshow(z, x=[str(v) for v in values], y=shown[label].tolist(), aspect="auto",
+                            color_continuous_scale=[[0, self.c["background"]], [1, self.c["heat"]]],
+                            labels={"color": value_title}, text_auto=".3~s")
+            fig.update_layout(height=max(320, 26 * len(shown) + 120), margin={"t": 30})
+            fig.update_yaxes(type="category", autorange="reversed")
+            fig.update_xaxes(type="category", side="top")
+            return fig
+        if chart == "Line" or (chart == "Auto" and by_time):
+            fig = px.line(long, x=label, y="\0value", color="\0series" if len(values) > 1 else None,
+                          markers=len(data) <= 60, color_discrete_sequence=palette, labels=names)
+        else:
+            if not by_time:
+                keep = data[label].head(self.PIVOT_BARS)
+                long = long[long[label].isin(set(keep))]
+            fig = px.bar(long, x=label, y="\0value", color="\0series" if len(values) > 1 else None,
+                         barmode="group", color_discrete_sequence=palette, labels=names)
+        fig.update_xaxes(type="category", title=None if len(rows) > 1 else str(rows[0]))
+        if percent:
+            fig.update_yaxes(ticksuffix="%")
+        fig.update_layout(height=440, margin={"t": 70}, legend={"title": None, "orientation": "h", "yanchor": "bottom",
+                                                               "y": 1.02, "x": 0})
+        return fig
+
     def class_probabilities(self, probabilities):
         """Horizontal bars of a prediction's probability per class (a Series)."""
         data = probabilities.sort_values(ascending=False).head(10).iloc[::-1]
