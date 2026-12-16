@@ -18,6 +18,7 @@ Live at -> [automator.mubashirshaikh.com](https://automator.mubashirshaikh.com/)
 - 📱 **Any Screen Size**: Works on phones, tablets, laptops and wide monitors. Cards, figures and buttons wrap to fit the screen, and each tab's settings sit beside the results on wide screens or above them on narrow ones. On a phone, open the sidebar (upload and cleaning) with » at the top left.  
 - 🌗 **Light and Dark Mode**: Switch with **Light / Dark / Auto** at the top of the sidebar (or in the ⋮ menu at the top right); Auto follows your device. Your choice is remembered in your browser, and charts are drawn to match the theme.  
 - 🗂️ **Overview**: Row/column counts, missing values, duplicates, a per-column summary and a data preview.  
+- 🔎 **Row Filters**: Under **Filter rows** in the sidebar, pick columns and keep only the rows you want (a range for numbers, a date range, chosen values for categories, or text that a column contains). Every tab, the dashboard and the model then use the filtered rows; the filters are shown under the title and in dashboard exports.  
 - 💡 **Insights**: A **data quality report** finds problems that mislead an analysis (placeholders like "N/A" or "-", numbers or dates stored as text, stray spaces, the same value spelled several ways, constant or mostly-empty columns, impossible values such as negative prices or ages over 120, duplicate rows, near-duplicate column names, extreme values) and fixes each one, or all of them, in a click; every fix can be undone. **Findings** describe the data in plain English: which columns move together, which groups differ (e.g. "fare is 161% above average for First class"), trends over time, lopsided columns, categories that dominate, and missing data, each with the statistic behind it. Add the findings to the dashboard or download them.  
 - 📊 **Statistics**: 7 kinds of descriptive statistics, filterable by metric and column, downloadable as CSV.  
 - 📈 **Visualizations**: 26 charts in 8 categories (distributions, relationships, time series, outliers...), downloadable as PNG.  
@@ -152,6 +153,7 @@ backend/
 │   ├── databases.py        # read-only database connections (PostgreSQL, MySQL, BigQuery, Snowflake)
 │   ├── dashboard.py        # dashboard export: stand-alone HTML file and Excel workbook
 │   ├── modeltrainer.py     # model creation: feature plan, training, comparison, prediction, explanations
+│   ├── filters.py          # row filters
 │   ├── quality.py          # data quality report and its fixes
 │   ├── insights.py         # findings in plain English (links, group differences, trends...)
 │   ├── project.py          # saving and opening .automator project files

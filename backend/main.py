@@ -21,7 +21,7 @@ import pandas as pd
 import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
-from modules import apiclient, databases, insights, project, quality, sources
+from modules import apiclient, databases, filters, insights, project, quality, sources
 
 
 class LazyModule:
@@ -1492,7 +1492,7 @@ def open_project():
     for k, v in (widgets.items() if isinstance(widgets, dict) else ()):
         if k.startswith(WIDGET_PREFIXES) and not k.startswith(PROJECT_SKIP):
             try:
-                ss[k] = v
+                ss[k] = tuple(v) if k.startswith("filt_range_") and isinstance(v, list) else v
             except Exception:  # a key Streamlit won't let us set: leave it at its default
                 continue
     ss.dash_items = []
@@ -1579,6 +1579,7 @@ def sidebar():
             return False
 
         cleaning_panel()
+        filter_panel()
         return True
 
 
@@ -1669,13 +1670,94 @@ def cleaning_panel():
         st.rerun()
 
 
+def base_data():
+    """The original or cleaned data, before the row filters."""
+    if st.session_state.dataset == "Cleaned" and st.session_state.get("cleaned_df") is not None:
+        return st.session_state.cleaned_df
+    return st.session_state.raw_df
+
+
 def current_data():
     """The DataFrame the tabs analyse, and a token identifying it for caching."""
-    if st.session_state.dataset == "Cleaned":
-        df = st.session_state.cleaned_df
-    else:
-        df = st.session_state.raw_df
-    return df, (str(st.session_state.file_id), st.session_state.dataset, st.session_state.get("data_version", 0))
+    df = base_data()
+    specs = st.session_state.get("active_filters") or []
+    sig = filters.signature(specs)
+    token = (str(st.session_state.file_id), st.session_state.dataset, st.session_state.get("data_version", 0), sig)
+    if sig:
+        df = filtered_rows(token, _df=df, _specs=specs)
+    return df, token
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def filtered_rows(token, _df, _specs):
+    return filters.apply(_df, _specs)
+
+
+# ── Row filters ──────────────────────────────────────────────────────────────
+# Chosen in the sidebar (keys filt_*), they apply to every tab. The filters
+# are rebuilt from the widgets in each run and kept in active_filters.
+def filter_panel():
+    df = base_data()
+    st.divider()
+    st.subheader("Filter rows", anchor=False)
+    columns = [c for c in df.columns if not df[c].isna().all()]
+    chosen = st.multiselect(
+        "Filter by", columns, key="filt_columns", placeholder="Choose columns",
+        help="Keep only the rows you want: every tab (and the dashboard and model) then uses them.",
+    )
+    specs = []
+    for col in chosen:
+        i = list(df.columns).index(col)
+        spec = filter_widget(df, col, i)
+        if spec is not None and filters.active(spec):
+            specs.append(spec)
+    st.session_state.active_filters = specs
+    if chosen:
+        st.button("Clear filters", icon=":material/filter_alt_off:", on_click=clear_filters, key="filters_clear")
+
+
+def filter_widget(df, col, i):
+    series = df[col]
+    kind = filters.kind_of(series)
+    label = str(col)
+    if kind == "range":
+        limits = filters.bounds(series)
+        if limits is None:
+            st.caption(f"{label}: only one value")
+            return None
+        low, high = st.slider(label, limits[0], limits[1], value=limits, key=f"filt_range_{i}")
+        if (low, high) == limits:
+            return None  # the whole range: no filter
+        return {"column": col, "kind": "range", "low": low, "high": high}
+    if kind == "dates":
+        limits = filters.bounds(series)
+        if limits is None:
+            st.caption(f"{label}: only one date")
+            return None
+        picked = st.date_input(label, value=limits, min_value=limits[0], max_value=limits[1], key=f"filt_dates_{i}")
+        if not isinstance(picked, (tuple, list)) or len(picked) != 2 or tuple(picked) == limits:
+            return None
+        return {"column": col, "kind": "dates", "start": picked[0], "end": picked[1]}
+    if kind == "values":
+        options = filters.choices(series)
+        values = st.multiselect(label, options, key=f"filt_values_{i}", placeholder="All values",
+                                format_func=str)
+        return {"column": col, "kind": "values", "values": values}
+    text = st.text_input(label, key=f"filt_text_{i}", placeholder="Contains...")
+    return {"column": col, "kind": "contains", "text": text}
+
+
+def clear_filters():
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith("filt_"):
+            del st.session_state[key]
+    st.session_state.active_filters = []
+
+
+def filter_note():
+    """"Filtered: ..." in words, or "" when no filters are on."""
+    specs = st.session_state.get("active_filters") or []
+    return "; ".join(filters.describe(spec) for spec in specs)
 
 
 # ── Pages ────────────────────────────────────────────────────────────────────
@@ -3098,9 +3180,13 @@ def dashboard_title():
 
 
 def dashboard_meta(df):
-    return [f"Data: {st.session_state.file_name}",
+    meta = [f"Data: {st.session_state.file_name}",
             f"{df.shape[0]:,} rows × {df.shape[1]:,} columns",
             f"{st.session_state.dataset.lower()} data"]
+    note = filter_note()
+    if note:
+        meta.append(f"Filtered: {note}")
+    return meta
 
 
 def export_snapshot(df, token):
@@ -3286,7 +3372,7 @@ TABS = {
 }
 # keys of the widgets whose choices are kept (download buttons excluded:
 # buttons have no state)
-WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_")
+WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_", "filt_")
 # dashboard settings: kept across tab switches and when new data is loaded
 DASH_SETTINGS = ("dash_title", "dash_description", "dash_theme", "dash_include_data", "dash_small")
 
@@ -3343,10 +3429,18 @@ def main():
 
     df, token = current_data()
     st.title(st.session_state.file_name, anchor=False)
-    st.caption(
-        f"{df.shape[0]:,} rows × {df.shape[1]:,} columns · "
-        f"{st.session_state.dataset.lower()} data"
-    )
+    note = filter_note()
+    if note:
+        total = len(base_data())
+        st.caption(f"{df.shape[0]:,} of {total:,} rows × {df.shape[1]:,} columns · "
+                   f"{st.session_state.dataset.lower()} data · :material/filter_alt: {note}")
+    else:
+        st.caption(f"{df.shape[0]:,} rows × {df.shape[1]:,} columns · {st.session_state.dataset.lower()} data")
+    if df.empty:
+        st.warning("No rows match the filters. Change or clear them in the sidebar.", icon=":material/filter_alt_off:")
+        st.button("Clear filters", icon=":material/filter_alt_off:", on_click=clear_filters, key="filters_clear_main")
+        prewarm()
+        return
     retrain_project_model(df, token)
 
     # Only the open tab's code runs (on_change="rerun"), so a click in one
