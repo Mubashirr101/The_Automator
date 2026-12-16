@@ -4,7 +4,8 @@
 #   sidebar  : load data (a file, a link, an API, a database, pasted cells or
 #              the sample data), clean it, choose which
 #              version of the data (original / cleaned) the tabs analyse
-#   tabs     : Overview | Statistics | Visualize | Outliers | Model | Dashboard
+#   tabs     : Overview | Insights | Statistics | Visualize | Pivot | Outliers | Model |
+#              Forecast | Dashboard
 #
 # Streamlit reruns this script on every interaction, so the data lives in
 # st.session_state and the expensive steps (reading, cleaning, statistics,
@@ -21,7 +22,7 @@ import pandas as pd
 import streamlit as st
 from modules.EDA import clean, descriptive_stats
 from modules.outlierdetector import KNN_METRICS, METHODS as OUTLIER_METHODS, OutlierDetector
-from modules import apiclient, databases, filters, insights, project, quality, sources
+from modules import apiclient, databases, filters, forecaster, insights, project, quality, sources
 
 
 class LazyModule:
@@ -1716,12 +1717,24 @@ def filter_panel():
         st.button("Clear filters", icon=":material/filter_alt_off:", on_click=clear_filters, key="filters_clear")
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
+def filter_info(token, col, _series):
+    """(kind, bounds or choices) of a column's filter: cached, as reading text dates is slow."""
+    kind = filters.kind_of(_series)
+    if kind in ("range", "dates"):
+        return kind, filters.bounds(_series)
+    if kind == "values":
+        return kind, filters.choices(_series)
+    return kind, None
+
+
 def filter_widget(df, col, i):
     series = df[col]
-    kind = filters.kind_of(series)
+    token = (str(st.session_state.file_id), st.session_state.dataset, st.session_state.get("data_version", 0))
+    kind, info = filter_info(token, col, series)
     label = str(col)
     if kind == "range":
-        limits = filters.bounds(series)
+        limits = info
         if limits is None:
             st.caption(f"{label}: only one value")
             return None
@@ -1730,7 +1743,7 @@ def filter_widget(df, col, i):
             return None  # the whole range: no filter
         return {"column": col, "kind": "range", "low": low, "high": high}
     if kind == "dates":
-        limits = filters.bounds(series)
+        limits = info
         if limits is None:
             st.caption(f"{label}: only one date")
             return None
@@ -1739,7 +1752,7 @@ def filter_widget(df, col, i):
             return None
         return {"column": col, "kind": "dates", "start": picked[0], "end": picked[1]}
     if kind == "values":
-        options = filters.choices(series)
+        options = info
         values = st.multiselect(label, options, key=f"filt_values_{i}", placeholder="All values",
                                 format_func=str)
         return {"column": col, "kind": "values", "values": values}
@@ -2224,7 +2237,7 @@ def pivot_headline(result, spec):
     top, bottom = numbers.idxmax(), numbers.idxmin()
     name = lambda i: " · ".join(str(table.loc[i, c]) for c in result.rows)  # noqa: E731
     pct = spec["show"] != "Values"
-    fmt = (lambda v: f"{v:.1f}%") if pct else (lambda v: f"{v:,.4g}")
+    fmt = (lambda v: f"{v:.1f}%") if pct else forecaster._fmt
     text = f"**{name(top)}** has the highest {value.lower() if pct else value} ({fmt(numbers[top])})"
     text += f" and **{name(bottom)}** the lowest ({fmt(numbers[bottom])})"
     if not pct and numbers[bottom] > 0 and numbers[top] / numbers[bottom] >= 1.5:
@@ -2313,6 +2326,152 @@ def pivot_blocks(card, item, df, token, theme):
         card.blocks.append(Block("plotly", pivot_figure(result, spec, theme)))
     caption = pivot_headline(result, spec).replace("**", "")
     card.blocks.append(Block("table", result.table.head(DASH_PIVOT_ROWS), caption=caption))
+
+
+# ── Forecast ─────────────────────────────────────────────────────────────────
+@st.cache_data(show_spinner=False, max_entries=16)
+def forecast_dates(token, _df):
+    return forecaster.date_columns(_df)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def forecast_periods(token, col, _df):
+    dates = forecaster.as_dates(_df, col)
+    return forecaster.periods_for(dates), forecaster.suggest_period(dates)
+
+
+@st.cache_data(show_spinner="Forecasting...", max_entries=16)
+def forecast_result(token, spec, _df):
+    s = dict(spec)
+    try:
+        history, notes = forecaster.series(_df, s["date"], s["value"], s["how"], s["period"])
+        name = "Rows" if s["value"] == forecaster.ROW_COUNT else str(s["value"])
+        result = forecaster.forecast(history, s["period"], s["horizon"], name)
+    except forecaster.ForecastError as e:
+        return None, str(e)
+    result.notes = notes
+    return result, None
+
+
+def forecast_spec(item):
+    p = dict(item.get("params") or ())
+    return (("date", p.get("date")), ("value", p.get("value", forecaster.ROW_COUNT)), ("how", p.get("how", "Sum")),
+            ("period", p.get("period", "Month")), ("horizon", int(p.get("horizon", 12))))
+
+
+def period_label(dates, period):
+    dates = pd.Series(pd.to_datetime(dates))
+    if period == "Quarter":
+        return (dates.dt.year.astype(str) + " Q" + dates.dt.quarter.astype(str)).tolist()
+    return dates.dt.strftime({"Year": "%Y", "Month": "%Y-%m"}.get(period, "%Y-%m-%d")).tolist()
+
+
+def forecast_settings(df, token):
+    dates = forecast_dates(token, df)
+    if not dates:
+        st.info("No date column found. Forecasts need a column of dates (or years). If your dates are "
+                "split over several columns, or written in an unusual way, combine or convert them first.",
+                icon=":material/event_busy:")
+        return None
+    date_col = st.selectbox("Date column", dates, key="fc_date")
+    measures = [c for c in column_options(df, "numeric") if not looks_like_id(df, c) and c != date_col]
+    default = forecaster.default_value(df, measures)
+    options = [forecaster.ROW_COUNT] + measures
+    value = st.selectbox("What to forecast", options, index=options.index(default) if default in options else 0,
+                         key="fc_value", help=f"**{forecaster.ROW_COUNT}** forecasts how many rows (orders, "
+                         "visits...) each period will have.")
+    counting = value == forecaster.ROW_COUNT
+    hows = ["Sum", "Average"]
+    how = st.radio("Per period", hows, index=hows.index(forecaster.default_how(value)), horizontal=True,
+                   key=f"fc_how_{options.index(value)}", disabled=counting,
+                   help="**Sum** for amounts that add up (sales, units); **Average** for levels (prices, "
+                   "temperatures).")
+    allowed, suggested = forecast_periods(token, date_col, df)
+    i = list(df.columns).index(date_col)
+    period = st.segmented_control("Period", allowed, default=suggested, key=f"fc_period_{i}") or suggested
+    horizon = st.slider(f"{period}s ahead", 1, forecaster.MAX_HORIZON[period],
+                        forecaster.DEFAULT_HORIZON[period], key=f"fc_horizon_{period}")
+    return (("date", date_col), ("value", value), ("how", "Sum" if counting else how), ("period", period),
+            ("horizon", horizon))
+
+
+def forecast_table(result):
+    table = result.forecast.copy()
+    table.insert(0, result.period, period_label(table.pop("Date"), result.period))
+    return table.rename(columns={"Low": "Low (80% range)", "High": "High (80% range)"})
+
+
+def forecast_figure(result, theme):
+    return vizualize(theme).forecast_chart(result.history, result.forecast, result.value_name, result.test,
+                                           show_last=max(48, 4 * len(result.forecast)))
+
+
+def forecast_tab(df, token):
+    left, right = split("forecast")
+    with left:
+        spec_tuple = forecast_settings(df, token)
+        if spec_tuple:
+            st.caption("Five simple methods are tested on the most recent periods, and the one that predicted "
+                       "them best makes the forecast. It continues the patterns in the data; it can't know "
+                       "about events that haven't happened before.")
+    if spec_tuple is None:
+        return
+    spec = dict(spec_tuple)
+    with right:
+        result, error = forecast_result(token, spec_tuple, df)
+        if error:
+            st.info(f"Can't forecast this: {error}", icon=":material/info:")
+            return
+        st.markdown(forecaster.summary(result, spec["how"]))
+        unit = result.period.lower()
+        future, recent = result.forecast["Forecast"], result.history.iloc[-len(result.forecast):]
+        cols = grid(3, 140, "kpis_forecast")
+        cols[0].metric(f"Next {unit}", forecaster._fmt(future.iloc[0]), border=True)
+        if spec["how"] == "Sum":
+            change = (future.sum() - recent.sum()) / abs(recent.sum()) * 100 if recent.sum() else None
+            cols[1].metric(f"Next {len(future)} {unit}s", forecaster._fmt(future.sum()),
+                           f"{round(change) + 0:+d}% vs the last {len(recent)}" if change is not None else None, border=True)
+        else:
+            change = (future.mean() - recent.mean()) / abs(recent.mean()) * 100 if recent.mean() else None
+            cols[1].metric(f"Average, next {len(future)} {unit}s", forecaster._fmt(future.mean()),
+                           f"{round(change) + 0:+d}% vs the last {len(recent)}" if change is not None else None, border=True)
+        best = result.errors.iloc[0]
+        cols[2].metric("Typical error", f"{best['Error %']:.0f}%" if pd.notna(best["Error %"]) else "n/a",
+                       help=f"How far off {result.method.lower()} was, on average, on the last "
+                       f"{len(result.test)} {unit}s (which it didn't see).", border=True)
+        st.plotly_chart(forecast_figure(result, current_theme()), key="forecast_chart")
+        for note in result.notes:
+            st.caption(note)
+        with st.expander("How the method was chosen", icon=":material/rule:"):
+            st.caption(f"Each method forecast the last {len(result.test)} {unit}s from the data before them. "
+                       "The smallest average error wins.")
+            st.dataframe(result.errors, hide_index=True, column_config={
+                "Average error": st.column_config.NumberColumn(format="localized"),
+                "Error %": st.column_config.NumberColumn(format="%.1f%%")})
+        table = forecast_table(result)
+        with st.expander("Forecast table", icon=":material/table:"):
+            st.dataframe(table, hide_index=True, column_config={
+                c: st.column_config.NumberColumn(format="localized") for c in table.columns[1:]})
+        title = f"Forecast of {result.value_name}" + (" (average)" if spec["how"] == "Average" else "")
+        used = [spec["date"]] + ([] if spec["value"] == forecaster.ROW_COUNT else [spec["value"]])
+        with st.container(horizontal=True):
+            download_csv(table, f"forecast_{safe_name(result.value_name)}", key="dl_forecast", index=False,
+                         label="Download forecast")
+            dashboard_button({"kind": "forecast", "title": title, "columns": tuple(used), "params": spec_tuple,
+                              "width": "full"}, key="dash_add_forecast")
+
+
+def forecast_blocks(card, item, df, token, theme):
+    from modules.dashboard import Block
+
+    spec_tuple = forecast_spec(item)
+    result, error = forecast_result(token, spec_tuple, df)
+    if error:
+        card.skipped = f"Can't forecast this: {error}"
+        return
+    card.blocks.append(Block("text", forecaster.summary(result, dict(spec_tuple)["how"])))
+    card.blocks.append(Block("plotly", forecast_figure(result, theme)))
+    card.blocks.append(Block("table", forecast_table(result)))
 
 
 OUTLIER_FAMILIES = {
@@ -2967,6 +3126,7 @@ DASH_KINDS = {
     "model": (":material/model_training:", "Model results"),
     "insights": (":material/lightbulb:", "Key findings"),
     "pivot": (":material/pivot_table_chart:", "Pivot table"),
+    "forecast": (":material/trending_up:", "Forecast"),
 }
 DASH_SAMPLE_ROWS = 20
 DASH_OUTLIER_ROWS = 20
@@ -3089,6 +3249,8 @@ def build_card(item, df, token, theme, run=None):
         model_blocks(card, token, theme, run)
     elif kind == "pivot":
         pivot_blocks(card, item, df, token, theme)
+    elif kind == "forecast":
+        forecast_blocks(card, item, df, token, theme)
     elif kind == "insights":
         found = find_insights(token, df)[:DASH_MAX_FINDINGS]
         if found:
@@ -3555,11 +3717,12 @@ TABS = {
     ":material/pivot_table_chart: Pivot": pivot_tab,
     ":material/scatter_plot: Outliers": outliers_tab,
     ":material/model_training: Model": model_tab,
+    ":material/trending_up: Forecast": forecast_tab,
     ":material/dashboard: Dashboard": dashboard_tab,
 }
 # keys of the widgets whose choices are kept (download buttons excluded:
 # buttons have no state)
-WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_", "filt_", "pvt_")
+WIDGET_PREFIXES = ("stat_", "viz_", "out_", "clean_", "mdl_", "filt_", "pvt_", "fc_")
 # dashboard settings: kept across tab switches and when new data is loaded
 DASH_SETTINGS = ("dash_title", "dash_description", "dash_theme", "dash_include_data", "dash_small")
 
@@ -3623,7 +3786,11 @@ def main():
                    f"{st.session_state.dataset.lower()} data · :material/filter_alt: {note}")
     else:
         st.caption(f"{df.shape[0]:,} rows × {df.shape[1]:,} columns · {st.session_state.dataset.lower()} data")
-    if df.empty:
+    if df.shape[1] == 0:
+        st.warning("This data has no columns left.", icon=":material/warning:")
+        prewarm()
+        return
+    if df.empty and filter_note():
         st.warning("No rows match the filters. Change or clear them in the sidebar.", icon=":material/filter_alt_off:")
         st.button("Clear filters", icon=":material/filter_alt_off:", on_click=clear_filters, key="filters_clear_main")
         prewarm()

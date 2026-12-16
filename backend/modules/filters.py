@@ -17,11 +17,24 @@ MAX_CHOICES = 500  # text columns with more distinct values get a "contains" fil
 FEW_NUMBERS = 12  # numeric columns with this few distinct values are filtered like categories
 
 
+def _text_dates(series):
+    """Whether a text column holds dates (e.g. "2024-03-01 10:15")."""
+    from modules.forecaster import _looks_like_dates
+
+    return series.dtype == object and _looks_like_dates(series)
+
+
+def as_dates(series):
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    return pd.to_datetime(series, errors="coerce", format="mixed")
+
+
 def kind_of(series):
     """Which filter suits a column."""
     if pd.api.types.is_bool_dtype(series):
         return "values"
-    if pd.api.types.is_datetime64_any_dtype(series):
+    if pd.api.types.is_datetime64_any_dtype(series) or _text_dates(series):
         return "dates"
     if pd.api.types.is_numeric_dtype(series):
         return "values" if series.nunique() <= FEW_NUMBERS else "range"
@@ -41,6 +54,8 @@ def choices(series):
 
 def bounds(series):
     """(low, high) of a range or dates filter, or None when there's no range."""
+    if series.dtype == object:
+        series = as_dates(series)
     values = series.dropna()
     if values.empty:
         return None
@@ -60,6 +75,7 @@ def _mask(df, spec):
     if kind == "range":
         return s.between(spec["low"], spec["high"])
     if kind == "dates":
+        s = as_dates(s)
         start = pd.Timestamp(spec["start"])
         end = pd.Timestamp(spec["end"]) + pd.Timedelta(days=1)  # the end day is included
         if getattr(s.dt, "tz", None) is not None:

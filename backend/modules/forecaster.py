@@ -27,6 +27,25 @@ Z80 = 1.2816  # 80% range of a normal distribution
 YEAR_WORDS = re.compile(r"(^|[^a-z])(year|yr|fy)([^a-z]|$)")
 
 
+AMOUNT_WORDS = re.compile(r"(?<![a-z])(sales|revenue|amount|total|units|quantity|qty|cost|profit|spend|income|volume|"
+                          r"passengers|orders|visits|views|clicks|count|value|price|fare|demand)(?:s|ing)?(?![a-z])")
+LEVEL_WORDS = re.compile(r"(?<![a-z])(price|rate|temp|age|score|ratio|percent|pct|avg|average|mean|expectancy|index|level|"
+                         r"rating|speed|close|open|high|low)(?![a-z])")
+
+
+def default_value(df, numeric):
+    """The column a forecast most likely wants (an amount), or ROW_COUNT."""
+    for col in numeric:
+        if AMOUNT_WORDS.search(str(col).lower()):
+            return col
+    return ROW_COUNT
+
+
+def default_how(col):
+    """Average for levels (prices, rates, temperatures), else Sum."""
+    return "Average" if col != ROW_COUNT and LEVEL_WORDS.search(str(col).lower()) else "Sum"
+
+
 class ForecastError(ValueError):
     pass
 
@@ -98,25 +117,40 @@ def _usual_range(dates):
     return dates[inside], int((~inside).sum())
 
 
+PERIOD_DAYS = {"Day": 1, "Week": 7, "Month": 30.4, "Quarter": 91.3, "Year": 365.25}
+
+
+def periods_for(dates):
+    """The periods that suit these dates: not shorter than the usual gap
+    between them (yearly data can't be split into months)."""
+    unique = pd.Series(_usual_range(dates)[0].unique()).sort_values()
+    if len(unique) < 2:
+        return list(PERIODS)
+    step = unique.diff().median() / pd.Timedelta(days=1)
+    return [p for p, days in PERIOD_DAYS.items() if days >= 0.8 * step] or ["Year"]
+
+
 def suggest_period(dates):
     """The period with a readable number of points and at least MIN_PERIODS of them."""
+    allowed = periods_for(dates)
     dates, _ = _usual_range(dates)
     if dates.empty:
         return "Month"
     days = (dates.max() - dates.min()).days
-    distinct = dates.dt.normalize().nunique()
-    if distinct <= 60 and dates.dt.month.eq(1).all() and dates.dt.day.eq(1).all():
-        return "Year"
-    for period, span in (("Day", 120), ("Week", 2 * 365), ("Month", 12 * 365), ("Quarter", 40 * 365)):
-        if days <= span:
+    for period, span in (("Day", 120), ("Week", 2 * 365), ("Month", 40 * 365), ("Quarter", 100 * 365)):
+        if days <= span and period in allowed:
             return period
-    return "Year"
+    return allowed[0] if allowed[0] != "Day" or days <= 120 else "Year"
 
 
 # ── Series ───────────────────────────────────────────────────────────────────
 def series(df, date_col, value_col=ROW_COUNT, how="Sum", period="Month"):
     """The value per period, and notes about what was dropped."""
     dates = as_dates(df, date_col)
+    allowed = periods_for(dates)
+    if period not in allowed:
+        raise ForecastError(f"the dates are further apart than a {period.lower()}: choose "
+                            f"{' or '.join(p.lower() for p in allowed)}.")
     keep = dates.notna()
     notes = []
     if (~keep).sum():
@@ -134,24 +168,22 @@ def series(df, date_col, value_col=ROW_COUNT, how="Sum", period="Month"):
     frame = pd.DataFrame({"date": dates[keep], "value": values[keep]})
     if frame.empty:
         raise ForecastError("no rows have a date.")
-    grouped = frame.set_index("date")["value"].resample(PERIODS[period])
+    grouped = frame.set_index("date")["value"].resample(PERIODS[period], label="left", closed="left")
     counts = grouped.count() if value_col != ROW_COUNT else grouped.size()
     if how == "Sum":
         out = grouped.sum(min_count=0)
         out = out.where(counts > 0, 0.0) if value_col == ROW_COUNT else out
     else:
         out = grouped.mean()
-    # a first or last period with much less data than usual is only partly covered
-    rows = frame.set_index("date")["value"].resample(PERIODS[period]).size()
-    typical = rows[rows > 0].median() if (rows > 0).any() else 0
+    # a first or last period the dates only partly cover (e.g. this month, not over yet)
     if how == "Sum" and len(out) > MIN_PERIODS + 2:
-        if rows.iloc[-1] < 0.5 * typical:
+        first, last = _partly_covered(frame["date"], out.index, period)
+        if last:
             out = out.iloc[:-1]
-            notes.append("The last period has much less data than usual (probably not over yet), so it was left out.")
-        if rows.iloc[0] < 0.5 * typical:
+            notes.append(f"The last {period.lower()} isn't fully in the data (probably not over yet), so it was left out.")
+        if first:
             out = out.iloc[1:]
-            notes.append("The first period has much less data than usual (probably only partly covered), "
-                         "so it was left out.")
+            notes.append(f"The first {period.lower()} is only partly in the data, so it was left out.")
     if how != "Sum" and out.isna().any():
         out = out.interpolate(limit_direction="both")
     out = out.fillna(0.0).astype(float)
@@ -159,6 +191,22 @@ def series(df, date_col, value_col=ROW_COUNT, how="Sum", period="Month"):
         out = out.iloc[-MAX_PERIODS:]
         notes.append(f"Only the latest {MAX_PERIODS:,} periods were used.")
     return out, notes
+
+
+def _partly_covered(dates, starts, period):
+    """(first, last): whether the dates cover less than 80% of the first or
+    last period. Data with a step as long as the period (a date per month for
+    months, years for years) always covers its periods."""
+    unique = pd.Series(dates.unique()).sort_values()
+    step = unique.diff().median() if len(unique) > 1 else pd.Timedelta(days=1)
+    offset = pd.tseries.frequencies.to_offset(PERIODS[period])
+    length = (starts[-1] + offset) - starts[-1]
+    if step >= 0.9 * length:
+        return False, False
+    last = (unique.iloc[-1] + step - starts[-1]) / length < 0.8
+    first_end = starts[0] + offset
+    first = (first_end - unique.iloc[0]) / ((first_end - starts[0]) or length) < 0.8
+    return bool(first), bool(last)
 
 
 # ── Methods ──────────────────────────────────────────────────────────────────
@@ -303,7 +351,8 @@ def summary(result, how="Sum"):
     sentence = (f" Method: **{result.method.lower()}**, chosen because it predicted the last "
                 f"{len(result.test)} {unit}{'s' * (len(result.test) != 1)} best")
     if pd.notna(best["Error %"]):
-        sentence += f" (off by {best['Error %']:.0f}% on average"
+        sentence += (" (almost exactly right" if best["Error %"] < 0.5 else
+                     f" (off by {best['Error %']:.0f}% on average")
         naive = errors[errors["Method"] == "Last value"]
         if result.method != "Last value" and len(naive) and naive.iloc[0]["Average error"] > 0:
             gain = 1 - best["Average error"] / naive.iloc[0]["Average error"]
@@ -311,6 +360,8 @@ def summary(result, how="Sum"):
                 sentence += f", {gain:.0%} better than repeating the last value"
         sentence += ")"
     text += sentence + "."
+    if pd.notna(best["Error %"]) and best["Error %"] > 40:
+        text += " This series is hard to predict, so treat the forecast as a rough guide."
     first = result.forecast.iloc[0]
     text += (f" The shaded range shows where 8 in 10 values should fall: next {unit} between "
              f"{_fmt(first['Low'])} and {_fmt(first['High'])}.")

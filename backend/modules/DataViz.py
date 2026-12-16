@@ -22,6 +22,7 @@ from matplotlib.figure import Figure
 import seaborn as sns
 import missingno as msno
 import plotly.express as px
+import plotly.graph_objects as go
 import pandas as pd
 import numpy as np
 
@@ -111,6 +112,12 @@ def _short(value, limit=24):
     else:
         text = str(value)
     return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _rgba(hex_color, alpha):
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"
 
 
 class vizualize:
@@ -701,6 +708,32 @@ class vizualize:
             fig.update_yaxes(ticksuffix="%")
         fig.update_layout(height=440, margin={"t": 70}, legend={"title": None, "orientation": "h", "yanchor": "bottom",
                                                                "y": 1.02, "x": 0})
+        return fig
+
+    def forecast_chart(self, history, forecast, value_name, test=None, show_last=None):
+        """History (a Series by date), the forecast (Date, Forecast, Low, High)
+        with its 80% range, and optionally the held-back test predictions."""
+        if show_last and len(history) > show_last:
+            history = history.iloc[-show_last:]
+        fig = go.Figure()
+        dates = list(forecast["Date"])
+        fig.add_trace(go.Scatter(
+            x=dates + dates[::-1], y=list(forecast["High"]) + list(forecast["Low"])[::-1],
+            fill="toself", fillcolor=_rgba(self.c["accent"], 0.18), line={"width": 0},
+            hoverinfo="skip", name="80% range",
+        ))
+        fig.add_trace(go.Scatter(x=history.index, y=history.values, mode="lines", name="Actual",
+                                 line={"color": self.c["primary"], "width": 2}))
+        if test is not None and len(test):
+            fig.add_trace(go.Scatter(x=test["Date"], y=test["Predicted"], mode="lines", name="Check on past data",
+                                     line={"color": self.c["subtle"], "width": 1.5, "dash": "dot"}))
+        # join the forecast to the last actual value so the line is continuous
+        fig.add_trace(go.Scatter(x=[history.index[-1]] + dates, y=[history.iloc[-1]] + list(forecast["Forecast"]),
+                                 mode="lines+markers" if len(dates) <= 40 else "lines", name="Forecast",
+                                 line={"color": self.c["accent"], "width": 2.5, "dash": "dash"},
+                                 marker={"size": 5}))
+        fig.update_layout(height=440, margin={"t": 70}, hovermode="x unified", yaxis_title=str(value_name),
+                          legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0})
         return fig
 
     def class_probabilities(self, probabilities):

@@ -25,6 +25,7 @@ NON_NEGATIVE_WORDS = {
 PERCENT_WORDS = {"percent", "percentage", "pct", "rate"}
 MOSTLY_ONE_VALUE = 0.95  # a column this dominated by one value tells you little
 MOSTLY_EMPTY = 0.5
+MIN_ROWS_CONSTANT = 5  # with fewer known values, one value repeated isn't a sign of a useless column
 MAX_EXAMPLES = 4
 SAMPLE_ROWS = 200_000  # text checks look at a sample of this many rows
 
@@ -181,7 +182,7 @@ def check(df):
                 col, n_missing, [], "drop_column", "Remove the column"))
 
         n_unique = int(known.nunique())
-        if n_unique == 1:
+        if n_unique == 1 and len(known) >= MIN_ROWS_CONSTANT:
             issues.append(Issue(
                 "constant", "fix", f"{col} has only one value",
                 f"Every value is {_examples(known.head(1))[0]}, so it says nothing about the rows.",
@@ -334,10 +335,13 @@ def replay(df, fixes):
     applied = []
     for fix, column in fixes:
         try:
-            df = apply(df, fix, column)
-            applied.append((fix, column))
+            fixed = apply(df, fix, column)
         except (KeyError, ValueError, TypeError):
             continue
+        if fixed.shape[0] == 0 or fixed.shape[1] == 0:
+            continue  # never empty the table
+        df = fixed
+        applied.append((fix, column))
     return df, applied
 
 
